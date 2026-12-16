@@ -1,0 +1,941 @@
+'use client';
+
+import dynamic from 'next/dynamic';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { toCsv } from '../../../lib/territory/csv.mjs';
+import { unpackZctas } from '../../../lib/territory/rows.mjs';
+import '../planner.css';
+
+const TerritoryMap = dynamic(() => import('./TerritoryMap'), { ssr: false });
+
+const STATUS_LABEL = {
+  filled: 'Filled',
+  unfilled: 'Unfilled',
+  not_this_year: 'Not this year',
+};
+const STATUS_COLOR = {
+  filled: '#0E9F6E',
+  unfilled: '#004DE1',
+  not_this_year: '#9CA3AF',
+};
+const ROW_HEIGHT = 64;
+
+function formatNumber(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  return Number(value).toLocaleString('en-US', { maximumFractionDigits: 0 });
+}
+
+function formatMoney(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  return Number(value).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: 0,
+  });
+}
+
+function formatMiles(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  return `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 1 })} mi`;
+}
+
+function formatRatio(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  return `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 })}× state median`;
+}
+
+function formatWhen(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+async function readJson(response) {
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(body.error || 'Request failed.');
+    error.status = response.status;
+    throw error;
+  }
+  return body;
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function boundsOf(rows) {
+  let west = 180;
+  let south = 90;
+  let east = -180;
+  let north = -90;
+  let count = 0;
+  for (const row of rows) {
+    if (row.lat == null || row.lon == null) continue;
+    west = Math.min(west, row.lon);
+    east = Math.max(east, row.lon);
+    south = Math.min(south, row.lat);
+    north = Math.max(north, row.lat);
+    count += 1;
+  }
+  if (!count) return null;
+  if (west === east) {
+    west -= 0.15;
+    east += 0.15;
+  }
+  if (south === north) {
+    south -= 0.15;
+    north += 0.15;
+  }
+  return [[west, south], [east, north]];
+}
+
+function matchesFilters(row, filters, query) {
+  if (filters.market && row.market !== filters.market) return false;
+  if (filters.state && row.state !== filters.state) return false;
+  if (filters.status && (row.status || 'unfilled') !== filters.status) return false;
+  if (filters.minScore > 0 && !(Number(row.score) >= filters.minScore)) return false;
+  if (filters.residentialOnly && row.residential === false) return false;
+  if (!query) return true;
+  const haystack = [
+    row.zcta,
+    row.placeName,
+    row.market,
+    row.state,
+    row.internName,
+    row.nearestCollege,
+  ].join(' ').toLowerCase();
+  return haystack.includes(query);
+}
+
+function compareRows(a, b, key, direction) {
+  const sign = direction === 'asc' ? 1 : -1;
+  const left = a[key];
+  const right = b[key];
+  if (left == null && right == null) return a.zcta.localeCompare(b.zcta);
+  if (left == null) return 1;
+  if (right == null) return -1;
+  if (typeof left === 'number' && typeof right === 'number') {
+    return (left - right) * sign || a.zcta.localeCompare(b.zcta);
+  }
+  return String(left).localeCompare(String(right)) * sign || a.zcta.localeCompare(b.zcta);
+}
+
+function summarize(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const market = row.market || 'Unassigned';
+    if (!groups.has(market)) {
+      groups.set(market, { market, filled: 0, unfilled: 0, notThisYear: 0, score: 0, scored: 0, count: 0 });
+    }
+    const group = groups.get(market);
+    group.count += 1;
+    if (row.status === 'filled') group.filled += 1;
+    else if (row.status === 'not_this_year') group.notThisYear += 1;
+    else group.unfilled += 1;
+    if (row.score != null) {
+      group.score += Number(row.score);
+      group.scored += 1;
+    }
+  }
+  const markets = [...groups.values()].map((group) => ({
+    ...group,
+    avg: group.scored ? Math.round(group.score / group.scored) : null,
+  }));
+  markets.sort((a, b) => b.unfilled - a.unfilled || a.market.localeCompare(b.market));
+  const totals = markets.reduce((sum, group) => ({
+    filled: sum.filled + group.filled,
+    unfilled: sum.unfilled + group.unfilled,
+    notThisYear: sum.notThisYear + group.notThisYear,
+    count: sum.count + group.count,
+  }), { filled: 0, unfilled: 0, notThisYear: 0, count: 0 });
+  return { markets, totals };
+}
+
+export default function TerritoryPlanner({ username }) {
+  const [zctas, setZctas] = useState([]);
+  const [colleges, setColleges] = useState([]);
+  const [stores, setStores] = useState([]);
+  const [source, setSource] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [market, setMarket] = useState('');
+  const [stateFilter, setStateFilter] = useState('');
+  const [status, setStatus] = useState('');
+  const [minScore, setMinScore] = useState(0);
+  const [residentialOnly, setResidentialOnly] = useState(true);
+  const [query, setQuery] = useState('');
+  const [sortKey, setSortKey] = useState('score');
+  const [sortDir, setSortDir] = useState('desc');
+  const [colorMode, setColorMode] = useState('status');
+  const [showColleges, setShowColleges] = useState(false);
+  const [showStores, setShowStores] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState(() => new Set());
+  const [active, setActive] = useState(null);
+  const [view, setView] = useState('map');
+  const [fitNonce, setFitNonce] = useState(0);
+  const [focus, setFocus] = useState(null);
+  const [statusVersion, setStatusVersion] = useState(0);
+  const [geometry, setGeometry] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [importOpen, setImportOpen] = useState(false);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    (async () => {
+      try {
+        const [zipResponse, pinResponse] = await Promise.all([
+          fetch('/api/territory/zctas', { signal: ac.signal }),
+          fetch('/api/territory/pins', { signal: ac.signal }),
+        ]);
+        const zipBody = await readJson(zipResponse);
+        setZctas(unpackZctas(zipBody));
+        setSource(zipBody.source || '');
+        setStatusVersion(1);
+        if (pinResponse.ok) {
+          const pinBody = await pinResponse.json();
+          setColleges(pinBody.colleges || []);
+          setStores(pinBody.stores || []);
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') setLoadError(err.message || 'Territory data could not be loaded.');
+      } finally {
+        if (!ac.signal.aborted) setLoading(false);
+      }
+    })();
+    return () => ac.abort();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.key === 'Escape') setActive(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const filters = useMemo(() => ({
+    market,
+    state: stateFilter,
+    status,
+    minScore,
+    residentialOnly,
+  }), [market, stateFilter, status, minScore, residentialOnly]);
+
+  const queryText = query.trim().toLowerCase();
+  const summaryBase = useMemo(
+    () => zctas.filter((row) => (
+      (!residentialOnly || row.residential !== false)
+      && (minScore <= 0 || Number(row.score) >= minScore)
+    )),
+    [zctas, residentialOnly, minScore]
+  );
+  const summary = useMemo(() => summarize(summaryBase), [summaryBase]);
+  const filtered = useMemo(() => {
+    const rows = zctas.filter((row) => matchesFilters(row, filters, queryText));
+    rows.sort((a, b) => compareRows(a, b, sortKey, sortDir));
+    return rows;
+  }, [zctas, filters, queryText, sortKey, sortDir]);
+  const bounds = useMemo(() => boundsOf(filtered.length ? filtered : zctas), [filtered, zctas]);
+  const states = useMemo(
+    () => [...new Set(zctas.map((row) => row.state).filter(Boolean))].sort(),
+    [zctas]
+  );
+  const activeRow = useMemo(
+    () => zctas.find((row) => row.zcta === active) || null,
+    [zctas, active]
+  );
+
+  function toggleSort(key) {
+    if (sortKey === key) setSortDir((dir) => (dir === 'asc' ? 'desc' : 'asc'));
+    else {
+      setSortKey(key);
+      setSortDir(key === 'zcta' || key === 'placeName' || key === 'market' || key === 'status' ? 'asc' : 'desc');
+    }
+  }
+
+  function mergeUpdates(updates, updatedAt, updatedBy) {
+    const byId = new Map(updates.map((update) => [update.zcta, update]));
+    setZctas((rows) => rows.map((row) => {
+      const update = byId.get(row.zcta);
+      if (!update) return row;
+      return {
+        ...row,
+        status: update.status,
+        ...(Object.prototype.hasOwnProperty.call(update, 'internName') ? { internName: update.internName } : {}),
+        ...(Object.prototype.hasOwnProperty.call(update, 'notes') ? { notes: update.notes } : {}),
+        updatedAt: updatedAt || new Date().toISOString(),
+        updatedBy: updatedBy || username,
+      };
+    }));
+    setStatusVersion((version) => version + 1);
+  }
+
+  async function patchUpdates(updates) {
+    let updatedAt = null;
+    let updatedBy = username;
+    for (let i = 0; i < updates.length; i += 400) {
+      const body = await readJson(await fetch('/api/territory/status', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ updates: updates.slice(i, i + 400) }),
+      }));
+      updatedAt = body.updatedAt || updatedAt;
+      updatedBy = body.updatedBy || updatedBy;
+    }
+    mergeUpdates(updates, updatedAt, updatedBy);
+  }
+
+  async function applyStatus(statusValue, ids) {
+    if (!ids.length) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      await patchUpdates(ids.map((zcta) => ({ zcta, status: statusValue })));
+      setNotice(`Updated ${ids.length.toLocaleString('en-US')} ${ids.length === 1 ? 'zip' : 'zips'}.`);
+    } catch (err) {
+      setNotice(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openZip(zcta) {
+    setActive(zcta);
+    setFocus({ zcta, nonce: Date.now() });
+    if (window.innerWidth < 960) setView('map');
+  }
+
+  function onZipClick(zcta, { additive }) {
+    if (!zcta) {
+      setActive(null);
+      return;
+    }
+    setSelected((prev) => {
+      if (!additive) return new Set([zcta]);
+      const next = new Set(prev);
+      if (next.has(zcta)) next.delete(zcta);
+      else next.add(zcta);
+      return next;
+    });
+    setActive(zcta);
+  }
+
+  function onBoxSelect(ids, { additive }) {
+    setSelected((prev) => {
+      if (!additive) return new Set(ids);
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+    setNotice(ids.length ? `Selected ${ids.length.toLocaleString('en-US')} zips in the box.` : 'No zips in that box.');
+  }
+
+  async function exportAll() {
+    setBusy(true);
+    setNotice('');
+    try {
+      const response = await fetch('/api/territory/export');
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.error || 'Export failed.');
+      }
+      downloadBlob(await response.blob(), 'territory-zips.csv');
+    } catch (err) {
+      setNotice(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (loading) {
+    return <main className="tp-screen"><article><h1>Loading territories…</h1></article></main>;
+  }
+  if (loadError) {
+    return (
+      <main className="tp-screen">
+        <article>
+          <p className="tp-kicker">Territory planner</p>
+          <h1>Map data is unavailable</h1>
+          <p>{loadError}</p>
+        </article>
+      </main>
+    );
+  }
+
+  return (
+    <main className="tp">
+      <header className="tp-header">
+        <div className="tp-brand">
+          <img src="/cwp-logo.png" alt="College Works" />
+          <div>
+            <h1>Territory Planner</h1>
+            <p className="tp-user">Signed in as <strong>{username}</strong></p>
+          </div>
+        </div>
+        <div className="tp-header-actions">
+          <div className="tp-view-toggle" role="tablist" aria-label="Planner view">
+            <button type="button" className="tp-btn" aria-pressed={view === 'map'} onClick={() => setView('map')}>Map</button>
+            <button type="button" className="tp-btn" aria-pressed={view === 'list'} onClick={() => setView('list')}>List</button>
+          </div>
+          <form action="/api/territory/logout" method="POST">
+            <button type="submit" className="tp-btn">Log out</button>
+          </form>
+        </div>
+      </header>
+
+      {source === 'fixture' ? (
+        <div className="tp-sample">Sample map. Scores and statuses are fake. Connect Supabase to load real territories.</div>
+      ) : null}
+
+      <div className="tp-summary" aria-label="Markets">
+        <button
+          type="button"
+          className="tp-chip"
+          aria-pressed={market === ''}
+          onClick={() => setMarket('')}
+        >
+          <b>All markets</b>
+          <span>{summary.totals.filled.toLocaleString('en-US')} filled · {summary.totals.unfilled.toLocaleString('en-US')} unfilled · {summary.totals.notThisYear.toLocaleString('en-US')} not this year</span>
+        </button>
+        {summary.markets.map((group) => (
+          <button
+            key={group.market}
+            type="button"
+            className="tp-chip"
+            aria-pressed={market === group.market}
+            onClick={() => setMarket((current) => (current === group.market ? '' : group.market))}
+          >
+            <b>{group.market}</b>
+            <span>{group.filled} filled · {group.unfilled} open · {group.notThisYear} skip · avg {group.avg ?? '—'}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="tp-filters">
+        <div className="tp-field">
+          <label htmlFor="tp-market">Market</label>
+          <select id="tp-market" value={market} onChange={(event) => setMarket(event.target.value)}>
+            <option value="">All markets</option>
+            {summary.markets.map((group) => <option key={group.market} value={group.market}>{group.market}</option>)}
+          </select>
+        </div>
+        <div className="tp-field">
+          <label htmlFor="tp-state">State</label>
+          <select id="tp-state" value={stateFilter} onChange={(event) => setStateFilter(event.target.value)}>
+            <option value="">All states</option>
+            {states.map((code) => <option key={code} value={code}>{code}</option>)}
+          </select>
+        </div>
+        <div className="tp-field">
+          <label htmlFor="tp-status">Status</label>
+          <select id="tp-status" value={status} onChange={(event) => setStatus(event.target.value)}>
+            <option value="">Any status</option>
+            <option value="unfilled">Unfilled</option>
+            <option value="filled">Filled</option>
+            <option value="not_this_year">Not this year</option>
+          </select>
+        </div>
+        <div className="tp-field tp-score-field">
+          <label htmlFor="tp-score">Minimum score {minScore}</label>
+          <input id="tp-score" type="range" min="0" max="100" value={minScore} onChange={(event) => setMinScore(Number(event.target.value))} />
+        </div>
+        <label className="tp-check">
+          <input type="checkbox" checked={residentialOnly} onChange={(event) => setResidentialOnly(event.target.checked)} />
+          Residential only
+        </label>
+        <div className="tp-field">
+          <label htmlFor="tp-search">Search</label>
+          <input id="tp-search" type="search" value={query} placeholder="Zip, place, intern" onChange={(event) => setQuery(event.target.value)} />
+        </div>
+        <div className="tp-actions">
+          <button
+            type="button"
+            className="tp-btn"
+            onClick={() => {
+              setStatus('unfilled');
+              setMinScore(0);
+              setSortKey('score');
+              setSortDir('desc');
+              if (window.innerWidth < 960) setView('list');
+            }}
+          >
+            Best unfilled
+          </button>
+          <button type="button" className="tp-btn" onClick={() => setImportOpen(true)}>Import CSV</button>
+          <button type="button" className="tp-btn" disabled={busy} onClick={exportAll}>Export all</button>
+          <button
+            type="button"
+            className="tp-btn"
+            onClick={() => downloadBlob(new Blob([toCsv(filtered)], { type: 'text/csv;charset=utf-8' }), 'territory-list.csv')}
+          >
+            Export list
+          </button>
+        </div>
+      </div>
+
+      <div className="tp-workspace" data-view={view}>
+        <section className="tp-list-pane" aria-label="Zip list">
+          <ZipList
+            rows={filtered}
+            selected={selected}
+            active={active}
+            sortKey={sortKey}
+            sortDir={sortDir}
+            onSort={toggleSort}
+            onToggle={(row, index, event) => {
+              if (event.shiftKey) {
+                setSelected((prev) => {
+                  const next = new Set(prev);
+                  const anchor = prevAnchor(filtered, prev, index);
+                  const [start, end] = [anchor, index].sort((a, b) => a - b);
+                  for (let i = start; i <= end; i += 1) next.add(filtered[i].zcta);
+                  return next;
+                });
+                return;
+              }
+              setSelected((prev) => {
+                const next = new Set(prev);
+                if (next.has(row.zcta)) next.delete(row.zcta);
+                else next.add(row.zcta);
+                return next;
+              });
+            }}
+            onToggleAll={() => {
+              setSelected((prev) => {
+                const next = new Set(prev);
+                const every = filtered.length > 0 && filtered.every((row) => next.has(row.zcta));
+                for (const row of filtered) {
+                  if (every) next.delete(row.zcta);
+                  else next.add(row.zcta);
+                }
+                return next;
+              });
+            }}
+            onOpen={openZip}
+          />
+        </section>
+        <section className="tp-map-pane" data-detail={activeRow ? 'open' : 'closed'}>
+          <TerritoryMap
+            zctas={zctas}
+            filters={filters}
+            colorMode={colorMode}
+            selected={selected}
+            statusVersion={statusVersion}
+            colleges={colleges}
+            stores={stores}
+            showColleges={showColleges}
+            showStores={showStores}
+            selectMode={selectMode}
+            bounds={bounds}
+            fitNonce={fitNonce}
+            focusNonce={focus?.nonce || 0}
+            focusZcta={focus?.zcta || null}
+            layoutKey={`${view}-${active ? 'open' : 'shut'}`}
+            onZipClick={onZipClick}
+            onBoxSelect={onBoxSelect}
+            onGeometry={setGeometry}
+          />
+          <div className="tp-map-tools">
+            {[['status', 'Status'], ['score', 'Score'], ['combined', 'Both']].map(([id, label]) => (
+              <button key={id} type="button" className="tp-btn" aria-pressed={colorMode === id} onClick={() => setColorMode(id)}>{label}</button>
+            ))}
+            <button type="button" className="tp-btn" aria-pressed={showColleges} onClick={() => setShowColleges((value) => !value)}>Colleges</button>
+            <button type="button" className="tp-btn" aria-pressed={showStores} onClick={() => setShowStores((value) => !value)}>Sherwin-Williams</button>
+            <button type="button" className="tp-btn" aria-pressed={selectMode} onClick={() => setSelectMode((value) => !value)}>
+              {selectMode ? 'Selecting' : 'Select area'}
+            </button>
+            <button type="button" className="tp-btn" onClick={() => setFitNonce((value) => value + 1)}>Fit</button>
+          </div>
+          <Legend mode={colorMode} showColleges={showColleges} showStores={showStores} geometry={geometry} />
+          {activeRow ? (
+            <ZipDetail
+              row={activeRow}
+              busy={busy}
+              onClose={() => setActive(null)}
+              onSave={async (draft) => {
+                setBusy(true);
+                setNotice('');
+                try {
+                  await patchUpdates([{
+                    zcta: activeRow.zcta,
+                    status: draft.status,
+                    internName: draft.internName.trim() || null,
+                    notes: draft.notes.trim() || null,
+                  }]);
+                  setNotice(`Saved ${activeRow.zcta}.`);
+                } catch (err) {
+                  setNotice(err.message);
+                  throw err;
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            />
+          ) : null}
+        </section>
+      </div>
+
+      {selected.size > 0 ? (
+        <div className="tp-bulk" role="region" aria-label="Bulk status">
+          <strong>{selected.size.toLocaleString('en-US')} selected</strong>
+          <button type="button" className="primary" disabled={busy} onClick={() => applyStatus('filled', [...selected])}>Filled</button>
+          <button type="button" disabled={busy} onClick={() => applyStatus('unfilled', [...selected])}>Unfilled</button>
+          <button type="button" disabled={busy} onClick={() => applyStatus('not_this_year', [...selected])}>Not this year</button>
+          <button type="button" onClick={() => setSelected(new Set())}>Clear</button>
+        </div>
+      ) : null}
+
+      {notice ? <div className="tp-alert" role="status" style={{ position: 'fixed', left: 12, top: 8, zIndex: 8, background: '#fff', padding: '8px 10px', borderRadius: 10 }}>{notice}</div> : null}
+
+      {importOpen ? (
+        <ImportDialog
+          busy={busy}
+          onClose={() => setImportOpen(false)}
+          onCommit={async (rows, updatedAt, updatedBy) => {
+            mergeUpdates(rows, updatedAt, updatedBy);
+            setImportOpen(false);
+            setNotice(`Imported ${rows.length.toLocaleString('en-US')} ${rows.length === 1 ? 'zip' : 'zips'}.`);
+          }}
+        />
+      ) : null}
+    </main>
+  );
+}
+
+function prevAnchor(rows, selected, index) {
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (selected.has(rows[i].zcta)) return i;
+  }
+  return index;
+}
+
+function ZipList({ rows, selected, active, sortKey, sortDir, onSort, onToggle, onToggleAll, onOpen }) {
+  const scrollerRef = useRef(null);
+  const headRef = useRef(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [height, setHeight] = useState(480);
+  const allChecked = rows.length > 0 && rows.every((row) => selected.has(row.zcta));
+  const someChecked = rows.some((row) => selected.has(row.zcta));
+
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return undefined;
+    const measure = () => setHeight(el.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (headRef.current) headRef.current.indeterminate = someChecked && !allChecked;
+  }, [someChecked, allChecked]);
+
+  const start = Math.max(0, Math.floor((scrollTop - 40) / ROW_HEIGHT) - 8);
+  const count = Math.ceil(height / ROW_HEIGHT) + 16;
+  const slice = rows.slice(start, start + count);
+  const mark = (key) => (sortKey === key ? (sortDir === 'asc' ? ' ↑' : ' ↓') : '');
+
+  return (
+    <>
+      <div className="tp-list-meta">{rows.length.toLocaleString('en-US')} zips</div>
+      <div
+        className="tp-list-scroll"
+        ref={scrollerRef}
+        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+      >
+        <div className="tp-list-head">
+          <input
+            ref={headRef}
+            type="checkbox"
+            checked={allChecked}
+            onChange={onToggleAll}
+            aria-label="Select all listed zips"
+          />
+          <button type="button" onClick={() => onSort('score')}>Score{mark('score')}</button>
+          <button type="button" onClick={() => onSort('placeName')}>Place{mark('placeName')}</button>
+          <button type="button" className="tp-col-market" onClick={() => onSort('market')}>Market{mark('market')}</button>
+          <button type="button" onClick={() => onSort('status')}>Status{mark('status')}</button>
+        </div>
+        <div style={{ height: rows.length * ROW_HEIGHT, position: 'relative' }}>
+          {slice.map((row, offset) => {
+            const index = start + offset;
+            return (
+              <div
+                key={row.zcta}
+                className={`tp-row${active === row.zcta ? ' is-active' : ''}${selected.has(row.zcta) ? ' is-selected' : ''}`}
+                style={{ top: index * ROW_HEIGHT }}
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.has(row.zcta)}
+                  aria-label={`Select ${row.zcta}`}
+                  onChange={(event) => onToggle(row, index, event.nativeEvent)}
+                />
+                <button type="button" className="open" onClick={() => onOpen(row.zcta)}>
+                  <div className="tp-score" style={{ color: Number(row.score) >= 75 ? '#9A3412' : '#111827' }}>
+                    {row.score == null ? '—' : Math.round(Number(row.score))}
+                  </div>
+                </button>
+                <button type="button" className="open" onClick={() => onOpen(row.zcta)}>
+                  <div className="place">{row.placeName || `Zip ${row.zcta}`}</div>
+                  <div className="meta">{row.zcta}{row.internName ? ` · ${row.internName}` : ''}</div>
+                </button>
+                <div className="market tp-col-market">{row.market}</div>
+                <div className="tp-status">
+                  <span className="tp-dot" style={{ '--c': STATUS_COLOR[row.status] || STATUS_COLOR.unfilled }} />
+                  {STATUS_LABEL[row.status] || 'Unfilled'}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function Legend({ mode, showColleges, showStores, geometry }) {
+  return (
+    <div className="tp-legend">
+      <strong>{mode === 'status' ? 'Status' : mode === 'score' ? 'Score' : 'Score and status'}</strong>
+      {mode === 'status' ? (
+        Object.entries(STATUS_LABEL).map(([id, label]) => (
+          <div key={id} className="tp-swatch"><span className="tp-dot" style={{ '--c': STATUS_COLOR[id] }} />{label}</div>
+        ))
+      ) : (
+        <>
+          <div className="tp-heat" />
+          <div className="tp-heat-labels"><span>0</span><span>100</span></div>
+          {mode === 'combined' ? <div className="tp-swatch">Outline shows filled, unfilled, or not this year.</div> : null}
+        </>
+      )}
+      {showColleges ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#6D28D9' }} />College, sized by enrollment</div> : null}
+      {showStores ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#0F766E' }} />Sherwin-Williams</div> : null}
+      {geometry?.circles ? <div className="tp-swatch">{geometry.circles.toLocaleString('en-US')} zips use a dot because no boundary was available.</div> : null}
+    </div>
+  );
+}
+
+function ZipDetail({ row, busy, onClose, onSave }) {
+  const [draft, setDraft] = useState(() => ({
+    status: row.status || 'unfilled',
+    internName: row.internName || '',
+    notes: row.notes || '',
+  }));
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    setDraft({
+      status: row.status || 'unfilled',
+      internName: row.internName || '',
+      notes: row.notes || '',
+    });
+    setMessage('');
+  }, [row]);
+
+  if (!draft) return null;
+  const dirty = draft.status !== (row.status || 'unfilled')
+    || draft.internName !== (row.internName || '')
+    || draft.notes !== (row.notes || '');
+  const score = Number(row.score);
+
+  return (
+    <form
+      className="tp-detail"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        setMessage('');
+        try {
+          await onSave(draft);
+          setMessage('Saved');
+        } catch (err) {
+          setMessage(err.message || 'Save failed.');
+        }
+      }}
+    >
+      <div className="tp-scroll">
+      <div className="tp-grab" />
+      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+        <div>
+          <div className="tp-kicker">{row.market || 'No market'} · {row.state || '—'}</div>
+          <h2>{row.placeName || `Zip ${row.zcta}`}</h2>
+        </div>
+        <button type="button" className="tp-btn" onClick={onClose} aria-label="Close">Close</button>
+      </div>
+      <div className="tp-badges">
+        {row.top100 ? <span className="tp-badge hot">Top 100{row.top100Production != null ? ` · ${formatNumber(row.top100Production)}` : ''}</span> : null}
+        {row.newMarket ? <span className="tp-badge">New market</span> : null}
+        {row.residential === false ? <span className="tp-badge">Not residential</span> : null}
+      </div>
+      <div className="tp-score-hero" style={{ color: score >= 75 ? '#9A3412' : '#111827' }}>
+        {row.score == null ? '—' : Math.round(score)}
+      </div>
+      <div className="tp-meter" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, score || 0))}%` }} /></div>
+      <dl className="tp-stats">
+        <div><dt>Home value vs state</dt><dd>{formatRatio(row.homeValueRatio)}</dd></div>
+        <div><dt>Median home value</dt><dd>{formatMoney(row.medianHomeValue)}</dd></div>
+        <div><dt>Median income</dt><dd>{formatMoney(row.medianIncome)}</dd></div>
+        <div><dt>Housing units</dt><dd>{formatNumber(row.housingUnits)}</dd></div>
+        <div><dt>Owner-occupied</dt><dd>{formatNumber(row.ownerOccupiedUnits)}</dd></div>
+        <div><dt>Owner homes within 10 mi</dt><dd>{formatNumber(row.ownerHomes10mi)}</dd></div>
+        <div><dt>Nearest Sherwin-Williams</dt><dd>{formatMiles(row.swMiles)}</dd></div>
+        <div><dt>Nearest 4-year college</dt><dd>{formatMiles(row.collegeMiles)}{row.nearestCollege ? ` · ${row.nearestCollege}` : ''}</dd></div>
+      </dl>
+      <label>Status</label>
+      <div className="tp-seg">
+        {Object.entries(STATUS_LABEL).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={draft.status === id}
+            onClick={() => setDraft((current) => ({ ...current, status: id }))}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <label htmlFor="tp-intern">Intern</label>
+      <input
+        id="tp-intern"
+        value={draft.internName}
+        maxLength={200}
+        onChange={(event) => setDraft((current) => ({ ...current, internName: event.target.value }))}
+      />
+      <label htmlFor="tp-notes">Notes</label>
+      <textarea
+        id="tp-notes"
+        value={draft.notes}
+        maxLength={4000}
+        onChange={(event) => setDraft((current) => ({ ...current, notes: event.target.value }))}
+      />
+      </div>
+      <div className="row-actions">
+        <button type="submit" className="primary" disabled={!dirty || busy}>{busy ? 'Saving…' : 'Save'}</button>
+      </div>
+      {message ? <p className={message === 'Saved' ? 'tp-ok' : 'message'}>{message}</p> : null}
+      {row.updatedBy ? <p className="meta">Updated by {row.updatedBy}{formatWhen(row.updatedAt) ? ` · ${formatWhen(row.updatedAt)}` : ''}</p> : null}
+    </form>
+  );
+}
+
+function ImportDialog({ busy, onClose, onCommit }) {
+  const [report, setReport] = useState(null);
+  const [csv, setCsv] = useState('');
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+
+  async function preview(text) {
+    setPending(true);
+    setError('');
+    setReport(null);
+    try {
+      const body = await readJson(await fetch('/api/territory/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ csv: text, commit: false }),
+      }));
+      setReport(body);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <div className="tp-modal-back" role="presentation" onMouseDown={onClose}>
+      <div
+        className="tp-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="tp-import-title"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <h2 id="tp-import-title">Import CSV</h2>
+        <p>Columns: zip, status, and optionally intern_name and notes. Status is filled, unfilled, or not_this_year.</p>
+        <input
+          type="file"
+          accept=".csv,text/csv,text/plain"
+          onChange={async (event) => {
+            const file = event.target.files?.[0];
+            if (!file) return;
+            const text = await file.text();
+            setCsv(text);
+            await preview(text);
+          }}
+        />
+        {pending ? <p>Checking rows…</p> : null}
+        {error ? <p className="message">{error}</p> : null}
+        {report ? (
+          <>
+            <p>
+              {report.summary.valid.toLocaleString('en-US')} valid, {report.summary.invalid.toLocaleString('en-US')} with errors.
+            </p>
+            {report.errors?.length ? (
+              <ul className="tp-error-list">
+                {report.errors.map((item) => (
+                  <li key={`${item.line}-${item.zip}-${item.message}`}>Line {item.line}{item.zip ? ` (${item.zip})` : ''}: {item.message}</li>
+                ))}
+              </ul>
+            ) : null}
+            {report.errorCount > report.errors.length ? (
+              <p>{(report.errorCount - report.errors.length).toLocaleString('en-US')} more errors are not shown.</p>
+            ) : null}
+            {report.preview?.length ? (
+              <table>
+                <thead><tr><th>Zip</th><th>Status</th><th>Intern</th><th>Notes</th></tr></thead>
+                <tbody>
+                  {report.preview.map((row) => (
+                    <tr key={`${row.line}-${row.zip}`}>
+                      <td>{row.zip}</td>
+                      <td>{STATUS_LABEL[row.status] || row.status}</td>
+                      <td>{row.internName}</td>
+                      <td>{row.notes}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : null}
+          </>
+        ) : null}
+        <div className="row-actions">
+          <button type="button" onClick={onClose}>Cancel</button>
+          <button
+            type="button"
+            className="primary"
+            disabled={pending || busy || !report?.summary?.valid}
+            onClick={async () => {
+              setPending(true);
+              setError('');
+              try {
+                const body = await readJson(await fetch('/api/territory/import', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ csv, commit: true }),
+                }));
+                await onCommit(body.appliedRows || [], body.updatedAt, body.updatedBy);
+              } catch (err) {
+                setError(err.message);
+                setPending(false);
+              }
+            }}
+          >
+            {report?.summary?.valid ? `Import ${report.summary.valid.toLocaleString('en-US')} valid rows` : 'Import'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,13 +1,10 @@
 /**
- * Scaffold for territory market data.
+ * Kept empty on purpose.
  *
- * This repository is public. Do not commit real zip-code market data,
- * territory assignments, or hire preferences here. Load those from a
- * private store later and pass them into TerritoryMap.
- *
- * Keep TerritoryMap a server component, or serve polygons from an
- * authenticated route under /api/territory (middleware already requires
- * a session for that prefix).
+ * This repository is public. Do not commit zip-code market data, scores,
+ * statuses, or hire notes here. The planner reads them from private
+ * Supabase through /api/territory, which middleware already requires a
+ * session for. Public ZCTA geometry lives in public/territory/zcta.json.
  *
  * @typedef {Object} ZipMarket
  * @property {string} zip

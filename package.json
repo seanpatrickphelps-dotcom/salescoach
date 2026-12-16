@@ -3,20 +3,25 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/copy-maplibre-worker.mjs",
+    "prebuild": "node scripts/copy-maplibre-worker.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "node --test lib/territory/*.test.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.30.0",
     "@breezystack/lamejs": "^1.1.0",
     "@supabase/supabase-js": "^2.45.0",
     "jose": "5.9.6",
+    "maplibre-gl": "5.24.2",
     "next": "14.2.0",
     "openai": "^4.55.0",
     "react": "^18",
     "react-dom": "^18",
-    "resend": "^4.0.0"
+    "resend": "^4.0.0",
+    "topojson-client": "3.1.0"
   }
 }
