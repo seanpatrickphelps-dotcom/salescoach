@@ -5,7 +5,7 @@
  * still draws only the zips returned by /api/territory/zctas.
  *
  * Coverage:
- * - Every ZCTA that touches CO, IL, IN, IA, KS, MI, MN, MO, NE, ND, OH, OK, WI
+ * - Every ZCTA that touches CO, IL, IN, IA, KS, MI, MN, MO, NE, ND, OH, OK, SD, WI
  * - Northwest Arkansas counties: Benton, Washington, Madison, Carroll,
  *   Crawford, Sebastian, Boone, Franklin
  * - Texas ZCTAs whose 2020 Gazetteer interior latitude is at or south of 31
@@ -26,7 +26,7 @@ const shpZip = path.join(cache, 'cb_2020_us_zcta520_500k.zip');
 const relFile = path.join(cache, 'tab20_zcta520_county20_natl.txt');
 const gazZip = path.join(cache, '2020_Gaz_zcta_national.zip');
 
-const FULL_STATES = new Set(['08', '17', '18', '19', '20', '26', '27', '29', '31', '38', '39', '40', '55']);
+const FULL_STATES = new Set(['08', '17', '18', '19', '20', '26', '27', '29', '31', '38', '39', '40', '46', '55']);
 const NWA_COUNTIES = new Set(['05007', '05143', '05087', '05015', '05033', '05131', '05009', '05047']);
 
 async function download(url, dest) {
