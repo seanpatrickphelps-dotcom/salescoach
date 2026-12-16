@@ -41,3 +41,28 @@ printf '%s' 'your password' | node scripts/hash-territory-password.mjs
 ```
 
 Paste the stdout line into that user's `hash` field. To add a login, append another `{"username","hash"}` object and redeploy. Removing a user from the array revokes access on the next request.
+
+### Territory data
+
+Market scores, statuses, colleges, and Sherwin-Williams stores are not in this repo. They live in a private Supabase Postgres database. The app reads and writes them only on the server, with the service role key. Do not add a `NEXT_PUBLIC_` prefix to either variable, and do not put the service role key in client code.
+
+Set both on the Vercel project `salescoach` (Production, and Preview if preview URLs should work):
+
+- `TERRITORY_SUPABASE_URL` — project URL, like `https://<ref>.supabase.co`
+- `TERRITORY_SUPABASE_SERVICE_KEY` — service role key, not the anon or publishable key
+
+Apply `supabase/territory_schema.sql` in the Supabase SQL editor, then load the four tables. The schema enables row level security and grants nothing to `anon` or `authenticated`. A missing status row is treated as unfilled. Writers should set `updated_at` and `updated_by`; the app does that from the signed-in username.
+
+If either Supabase variable is missing, `/territory` loads and the APIs return a clear configuration error. For a local sample map only, set `TERRITORY_USE_FIXTURE=1` and leave both Supabase variables unset. That flag generates fake scores from the public zip boundaries. Do not set it on Vercel.
+
+Zip polygons are public-domain Census 2020 ZCTA cartographic boundaries (`cb_2020_us_zcta520_500k`), simplified to about 220 meters and stored in `public/territory/zcta.json`. The file covers Colorado, Illinois, Indiana, Iowa, Kansas, Michigan, Minnesota, Missouri, Nebraska, North Dakota, Ohio, Oklahoma, Wisconsin, Northwest Arkansas (Benton, Washington, Madison, Carroll, Crawford, Sebastian, Boone, and Franklin counties), and Texas ZCTAs whose Census interior point is at or south of 31°N. The map draws only zips the API returns. A zip with no polygon is a circle at its latitude and longitude. Rebuild the file with `node scripts/build-zcta-topology.mjs` (needs network and `npx mapshaper`).
+
+Authenticated routes, all behind the same session as `/territory`:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/territory/zctas` | Zip attributes plus status. Attribute rows are cached in the server process for 10 minutes. Status is read on each request. |
+| `GET` | `/api/territory/pins` | Colleges and Sherwin-Williams stores. |
+| `PATCH` | `/api/territory/status` | One or many `{ zcta, status, internName?, notes? }` updates. |
+| `POST` | `/api/territory/import` | CSV preview (`commit: false`) or import (`commit: true`). |
+| `GET` | `/api/territory/export` | CSV of every zip. |
