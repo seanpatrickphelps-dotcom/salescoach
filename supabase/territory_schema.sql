@@ -22,6 +22,7 @@ create table if not exists territory_zctas (
   median_home_value numeric,
   median_income numeric,
   housing_units integer,
+  size_basis_units numeric,
   median_year_built integer,
   owner_occupied_units integer,
   owner_homes_10mi integer,
@@ -45,6 +46,9 @@ comment on column territory_zctas.median_year_built is
 alter table territory_zctas add column if not exists sw_stores_10mi integer;
 alter table territory_zctas add column if not exists sw_density_10k numeric;
 alter table territory_zctas add column if not exists hdd numeric;
+alter table territory_zctas add column if not exists size_basis_units numeric;
+comment on column territory_zctas.size_basis_units is
+  'Housing-unit basis used for the homes score. For a nonresidential anchor this can be the surrounding 10-mile ring. Null when the zip''s own housing units were used.';
 comment on column territory_zctas.sw_stores_10mi is
   'Sherwin-Williams stores within 10 miles. Null on older rows.';
 comment on column territory_zctas.sw_density_10k is
