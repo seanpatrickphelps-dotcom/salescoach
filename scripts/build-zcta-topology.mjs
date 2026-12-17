@@ -9,6 +9,7 @@
  * - Northwest Arkansas counties: Benton, Washington, Madison, Carroll,
  *   Crawford, Sebastian, Boone, Franklin
  * - Texas ZCTAs whose 2020 Gazetteer interior latitude is at or south of 31
+ * - Additional Census ZCTAs listed in scripts/extra-zctas.txt
  *
  * Usage: node scripts/build-zcta-topology.mjs
  * Downloads Census files into data/census/ (gitignored) and runs npx mapshaper.
@@ -80,7 +81,14 @@ for (const [zcta, set] of counties) {
   const northwestArkansas = [...set].some((county) => NWA_COUNTIES.has(county));
   if ([...states].some((state) => FULL_STATES.has(state)) || northwestArkansas || texas) keep.push(zcta);
 }
-keep.sort();
+const extraText = await readFile(path.join(root, 'scripts', 'extra-zctas.txt'), 'utf8');
+const extra = new Set(keep);
+for (const zcta of extraText.split(/\s+/)) {
+  if (/^\d{5}$/.test(zcta)) extra.add(zcta);
+}
+const keepAll = [...extra].sort();
+keep.length = 0;
+keep.push(...keepAll);
 const allow = path.join(cache, 'allow.csv');
 await writeFile(allow, `zcta\n${keep.join('\n')}\n`);
 
