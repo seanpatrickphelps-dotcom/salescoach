@@ -5,7 +5,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import { feature } from 'topojson-client';
 import { combineFilter, contextFilter, searchBlob, zctaId } from '../../../lib/territory/mapFilter.mjs';
 import { statusLabel } from '../../../lib/territory/status.mjs';
-import { DETAIL_MIN_ZOOM, OVERVIEW_MAX_ZOOM, simplifyPolygons, ZIP_BOUNDARY_TOLERANCE } from '../../../lib/territory/zipSource.mjs';
+import { DETAIL_MIN_ZOOM, OVERVIEW_MAX_ZOOM, OVERVIEW_TILE_MAXZOOM, simplifyPolygons } from '../../../lib/territory/zipSource.mjs';
 import { ZCTA_URL } from '../../../lib/territory/zctaUrl.js';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
@@ -411,7 +411,7 @@ export default function TerritoryMap({
       map.addSource('zips-overview', {
         type: 'geojson',
         data: simplifyPolygons(built.polygons),
-        tolerance: ZIP_BOUNDARY_TOLERANCE,
+        maxzoom: OVERVIEW_TILE_MAXZOOM,
         buffer: 64,
       });
       map.addSource('zip-points', { type: 'geojson', data: built.points });
@@ -456,7 +456,6 @@ export default function TerritoryMap({
       map.on('zoom', () => {
         if (map.getZoom() >= 5) ensureDetail();
       });
-      map.once('idle', ensureDetail);
       const context = contextFilter(filters);
       map.addLayer({
         id: 'zip-circle-context',
@@ -515,8 +514,16 @@ export default function TerritoryMap({
         polygons: built.polygons.features.length,
         circles: built.points.features.length,
       });
-      setSourcesReady(true);
-      setLoadState({ phase: 'ready', pct: 100 });
+      let revealed = false;
+      const reveal = () => {
+        if (revealed || cancelled) return;
+        revealed = true;
+        clearTimeout(giveUp);
+        setSourcesReady(true);
+        setLoadState({ phase: 'ready', pct: 100 });
+      };
+      const giveUp = setTimeout(reveal, 8000);
+      map.once('idle', reveal);
     };
     addLayersRef.current = tryAddLayers;
 
