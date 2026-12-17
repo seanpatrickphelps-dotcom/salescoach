@@ -6,6 +6,7 @@ import { feature } from 'topojson-client';
 import { combineFilter, contextFilter, searchBlob, zctaId } from '../../../lib/territory/mapFilter.mjs';
 import { statusLabel } from '../../../lib/territory/status.mjs';
 import { DETAIL_MIN_ZOOM, geometryIndex, OVERVIEW_MAX_ZOOM, OVERVIEW_TOLERANCE, simplifyTopology } from '../../../lib/territory/zipSource.mjs';
+import { scoreFillExpression } from '../../../lib/territory/scoreColor.mjs';
 import { ZCTA_URL } from '../../../lib/territory/zctaUrl.js';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
@@ -36,19 +37,9 @@ function statusColorExpression() {
   return ['match', ['get', 'status'], 'filled', '#0E9F6E', 'not_this_year', '#C5CDD6', '#004DE1'];
 }
 
-function heatColorExpression() {
-  return [
-    'interpolate', ['linear'], ['to-number', ['get', 'score']],
-    0, '#E8EEF9',
-    25, '#FDE68A',
-    50, '#FB923C',
-    75, '#EA580C',
-    100, '#9A3412',
-  ];
-}
-
 function fillColor(mode) {
-  return mode === 'status' ? statusColorExpression() : heatColorExpression();
+  if (mode === 'status') return statusColorExpression();
+  return scoreFillExpression({ grayFilled: mode === 'score' });
 }
 
 function lineColor(mode) {
