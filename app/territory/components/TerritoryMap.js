@@ -5,7 +5,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import { feature } from 'topojson-client';
 import { combineFilter, contextFilter, searchBlob, zctaId } from '../../../lib/territory/mapFilter.mjs';
 import { statusLabel } from '../../../lib/territory/status.mjs';
-import { DETAIL_MIN_ZOOM, OVERVIEW_MAX_ZOOM, OVERVIEW_TILE_MAXZOOM, simplifyPolygons } from '../../../lib/territory/zipSource.mjs';
+import { OVERVIEW_MAX_ZOOM, OVERVIEW_TOLERANCE, simplifyPolygons } from '../../../lib/territory/zipSource.mjs';
 import { ZCTA_URL } from '../../../lib/territory/zctaUrl.js';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
@@ -14,7 +14,15 @@ const EMPTY_STYLE = {
   sources: {},
   layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#e6eef3' } }],
 };
+const WEBGL_BLOCKED = 'Your browser blocked the map\'s graphics. Fully quit and reopen your browser, or try another browser.';
 const STATES_URL = '/geography/us-states-10m.json';
+
+function webGLBlocked(event) {
+  const error = event?.error || {};
+  const type = String(error.type || event?.type || '');
+  const message = `${error.message || ''} ${error.statusMessage || ''}`;
+  return /webgl/i.test(type) || /webgl|context loss/i.test(message);
+}
 const USER_LAYERS = ['zip-fill-overview', 'zip-line-overview', 'zip-fill', 'zip-line', 'zip-circle'];
 const CONTEXT_LAYERS = [
   'zip-fill-context-overview', 'zip-line-context-overview',
@@ -243,7 +251,7 @@ function pushStatus(map, pointIds, updates) {
 }
 
 function addPolygonLayers(map, source, overview, part, mode, filters, beforeId) {
-  const zoom = overview ? { maxzoom: OVERVIEW_MAX_ZOOM } : { minzoom: DETAIL_MIN_ZOOM };
+  const zoom = { maxzoom: OVERVIEW_MAX_ZOOM };
   const id = (name) => (overview ? `${name}-overview` : name);
   const place = (layer) => {
     if (beforeId && map.getLayer(beforeId)) map.addLayer(layer, beforeId);
@@ -399,6 +407,8 @@ export default function TerritoryMap({
     if (!container) return undefined;
     let map;
     let cancelled = false;
+    let onContextLost = null;
+    let onContextRestored = null;
     let hovered = null;
     let topologyText = '';
     let statesCollection = null;
@@ -433,7 +443,7 @@ export default function TerritoryMap({
       map.addSource('zips-overview', {
         type: 'geojson',
         data: simplifyPolygons(built.polygons),
-        maxzoom: OVERVIEW_TILE_MAXZOOM,
+        tolerance: OVERVIEW_TOLERANCE,
         buffer: 64,
       });
       map.addSource('zip-points', { type: 'geojson', data: built.points });
@@ -459,30 +469,6 @@ export default function TerritoryMap({
       const underOutline = map.getLayer('state-outline') ? 'state-outline' : labels;
       addPolygonLayers(map, 'zips-overview', true, 'context', mode, filters, underOutline);
       addPolygonLayers(map, 'zips-overview', true, 'fill', mode, filters, underOutline);
-      let detailAdded = false;
-      const ensureDetail = () => {
-        if (detailAdded || cancelled || map.getSource('zips')) return;
-        detailAdded = true;
-        const currentMode = propsRef.current.colorMode;
-        const currentFilters = propsRef.current.filters;
-        const features = built.polygons.features.map((feature) => {
-          const shadow = statusShadowRef.current.get(feature.id);
-          if (!shadow) return feature;
-          return {
-            ...feature,
-            properties: { ...feature.properties, status: shadow.status, q: shadow.q },
-          };
-        });
-        map.addSource('zips', { type: 'geojson', data: { type: 'FeatureCollection', features } });
-        const underOutline = map.getLayer('state-outline') ? 'state-outline' : firstLabelLayerId(map);
-        addPolygonLayers(map, 'zips', false, 'context', currentMode, currentFilters, underOutline);
-        addPolygonLayers(map, 'zips', false, 'fill', currentMode, currentFilters, underOutline);
-        applyFilter(map, currentFilters);
-        for (const id of propsRef.current.selected) setFlag(map, built.pointIds, id, { selected: true });
-      };
-      map.on('zoom', () => {
-        if (map.getZoom() >= 5) ensureDetail();
-      });
       const context = contextFilter(filters);
       const underLabels = firstLabelLayerId(map);
       const addMarker = (layer) => {
@@ -583,6 +569,18 @@ export default function TerritoryMap({
         });
         map.addControl(new maplibregl.NavigationControl({ showCompass: false, visualizePitch: false }), 'top-right');
         mapRef.current = map;
+        const canvas = map.getCanvas();
+        onContextLost = (event) => {
+          event.preventDefault();
+          if (!cancelled) setMapError(WEBGL_BLOCKED);
+        };
+        onContextRestored = () => {
+          if (cancelled) return;
+          setMapError('');
+          try { map.resize(); } catch { /* removed */ }
+        };
+        canvas.addEventListener('webglcontextlost', onContextLost);
+        canvas.addEventListener('webglcontextrestored', onContextRestored);
 
         let styleFailed = false;
         const giveUpOnStyle = setTimeout(() => {
@@ -593,6 +591,10 @@ export default function TerritoryMap({
         }, 7000);
         map.on('load', () => clearTimeout(giveUpOnStyle));
         map.on('error', (event) => {
+          if (webGLBlocked(event)) {
+            if (!cancelled) setMapError(WEBGL_BLOCKED);
+            return;
+          }
           const message = event?.error?.message || '';
           const styleFailedToLoad = /failed to load|could not be loaded|ajaxerror/i.test(message);
           if (!styleFailed && styleFailedToLoad && !map.isStyleLoaded()) {
@@ -747,9 +749,11 @@ export default function TerritoryMap({
         await new Promise((resolve) => setTimeout(resolve, 40));
         if (cancelled) return;
         tryAddLayers();
+        topologyText = '';
       } catch (err) {
         if (cancelled || err?.name === 'AbortError') return;
-        setMapError(err instanceof Error ? err.message : 'The map could not start.');
+        const message = err instanceof Error ? err.message : '';
+        setMapError(webGLBlocked({ error: err }) ? WEBGL_BLOCKED : (message || 'The map could not start.'));
       }
     })();
 
@@ -757,7 +761,12 @@ export default function TerritoryMap({
       cancelled = true;
       addLayersRef.current = () => {};
       ac.abort();
-      map?.remove();
+      if (map) {
+        const canvas = map.getCanvas?.();
+        canvas?.removeEventListener('webglcontextlost', onContextLost);
+        canvas?.removeEventListener('webglcontextrestored', onContextRestored);
+        map.remove();
+      }
       mapRef.current = null;
     };
   }, []);
