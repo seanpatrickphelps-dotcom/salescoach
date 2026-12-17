@@ -3,22 +3,19 @@
 import dynamic from 'next/dynamic';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toCsv } from '../../../lib/territory/csv.mjs';
+import { searchBlob } from '../../../lib/territory/mapFilter.mjs';
 import { unpackZctas } from '../../../lib/territory/rows.mjs';
+import { scoreBreakdown } from '../../../lib/territory/score.mjs';
+import { STATUS_COLOR, STATUS_LABEL, STATUS_OUTLINE } from '../../../lib/territory/status.mjs';
 import '../planner.css';
 
 const TerritoryMap = dynamic(() => import('./TerritoryMap'), { ssr: false });
 
-const STATUS_LABEL = {
-  filled: 'Filled',
-  unfilled: 'Unfilled',
-  not_this_year: 'Not this year',
-};
-const STATUS_COLOR = {
-  filled: '#0E9F6E',
-  unfilled: '#004DE1',
-  not_this_year: '#9CA3AF',
-};
 const ROW_HEIGHT = 64;
+const LIST_HEAD = 44;
+const IMPORT_EXAMPLE = `zip,status,intern_name,notes
+80202,filled,Alex Kim,Sample hire note
+80301,unfilled,,`;
 
 function formatNumber(value) {
   if (value == null || !Number.isFinite(Number(value))) return '—';
@@ -98,22 +95,28 @@ function boundsOf(rows) {
   return [[west, south], [east, north]];
 }
 
-function matchesFilters(row, filters, query) {
+function matchesFilters(row, filters) {
   if (filters.market && row.market !== filters.market) return false;
   if (filters.state && row.state !== filters.state) return false;
   if (filters.status && (row.status || 'unfilled') !== filters.status) return false;
   if (filters.minScore > 0 && !(Number(row.score) >= filters.minScore)) return false;
   if (filters.residentialOnly && row.residential === false) return false;
-  if (!query) return true;
-  const haystack = [
-    row.zcta,
-    row.placeName,
-    row.market,
-    row.state,
-    row.internName,
-    row.nearestCollege,
-  ].join(' ').toLowerCase();
-  return haystack.includes(query);
+  if (!filters.query) return true;
+  return searchBlob(row).includes(filters.query);
+}
+
+function countLine(group, withAverage) {
+  const text = `${group.filled.toLocaleString('en-US')} filled · ${group.unfilled.toLocaleString('en-US')} unfilled · ${group.notThisYear.toLocaleString('en-US')} not this year`;
+  return withAverage ? `${text} · avg ${group.avg ?? '—'}` : text;
+}
+
+function useDebounced(value, delay) {
+  const [current, setCurrent] = useState(value);
+  useEffect(() => {
+    const id = setTimeout(() => setCurrent(value), delay);
+    return () => clearTimeout(id);
+  }, [value, delay]);
+  return current;
 }
 
 function compareRows(a, b, key, direction) {
@@ -183,6 +186,8 @@ export default function TerritoryPlanner({ username }) {
   const [active, setActive] = useState(null);
   const [view, setView] = useState('map');
   const [fitNonce, setFitNonce] = useState(0);
+  const [fitRequest, setFitRequest] = useState(0);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [focus, setFocus] = useState(null);
   const [statusVersion, setStatusVersion] = useState(0);
   const [geometry, setGeometry] = useState(null);
@@ -224,15 +229,15 @@ export default function TerritoryPlanner({ username }) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const queryText = query.trim().toLowerCase();
   const filters = useMemo(() => ({
     market,
     state: stateFilter,
     status,
     minScore,
     residentialOnly,
-  }), [market, stateFilter, status, minScore, residentialOnly]);
-
-  const queryText = query.trim().toLowerCase();
+    query: queryText,
+  }), [market, stateFilter, status, minScore, residentialOnly, queryText]);
   const summaryBase = useMemo(
     () => zctas.filter((row) => (
       (!residentialOnly || row.residential !== false)
@@ -242,11 +247,20 @@ export default function TerritoryPlanner({ username }) {
   );
   const summary = useMemo(() => summarize(summaryBase), [summaryBase]);
   const filtered = useMemo(() => {
-    const rows = zctas.filter((row) => matchesFilters(row, filters, queryText));
+    const rows = zctas.filter((row) => matchesFilters(row, filters));
     rows.sort((a, b) => compareRows(a, b, sortKey, sortDir));
     return rows;
-  }, [zctas, filters, queryText, sortKey, sortDir]);
-  const bounds = useMemo(() => boundsOf(filtered.length ? filtered : zctas), [filtered, zctas]);
+  }, [zctas, filters, sortKey, sortDir]);
+  const bounds = useMemo(() => boundsOf(filtered), [filtered]);
+  const zoomQuery = useDebounced(queryText, 300);
+  const zoomKey = `${market}|${stateFilter}|${zoomQuery}`;
+  const zoomKeyRef = useRef(zoomKey);
+  useEffect(() => {
+    if (zoomKeyRef.current === zoomKey) return;
+    zoomKeyRef.current = zoomKey;
+    setFitRequest((value) => value + 1);
+  }, [zoomKey]);
+  const activeFilterCount = [market, stateFilter, status, minScore > 0, residentialOnly === false, queryText].filter(Boolean).length;
   const states = useMemo(
     () => [...new Set(zctas.map((row) => row.state).filter(Boolean))].sort(),
     [zctas]
@@ -321,14 +335,24 @@ export default function TerritoryPlanner({ username }) {
       setActive(null);
       return;
     }
-    setSelected((prev) => {
-      if (!additive) return new Set([zcta]);
-      const next = new Set(prev);
-      if (next.has(zcta)) next.delete(zcta);
-      else next.add(zcta);
-      return next;
-    });
+    if (additive) {
+      setSelected((prev) => {
+        const next = new Set(prev);
+        if (next.has(zcta)) next.delete(zcta);
+        else next.add(zcta);
+        return next;
+      });
+    }
     setActive(zcta);
+  }
+
+  function showBestUnfilled() {
+    setStatus('unfilled');
+    setMinScore(75);
+    setSortKey('score');
+    setSortDir('desc');
+    setFitRequest((value) => value + 1);
+    if (window.innerWidth < 960) setView('list');
   }
 
   function onBoxSelect(ids, { additive }) {
@@ -340,6 +364,28 @@ export default function TerritoryPlanner({ username }) {
     });
     setNotice(ids.length ? `Selected ${ids.length.toLocaleString('en-US')} zips in the box.` : 'No zips in that box.');
   }
+
+  const bulkRef = useRef(null);
+  useEffect(() => {
+    const bar = bulkRef.current;
+    if (!bar) return undefined;
+    const place = () => {
+      const sheet = document.querySelector('.tp-detail');
+      const visible = sheet && sheet.getClientRects().length > 0 && window.innerWidth < 960;
+      if (!visible) {
+        bar.style.bottom = '';
+        return;
+      }
+      const top = sheet.getBoundingClientRect().top;
+      bar.style.bottom = `${Math.max(12, window.innerHeight - top + 8)}px`;
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => {
+      window.removeEventListener('resize', place);
+      bar.style.bottom = '';
+    };
+  }, [active, selected.size, view, loading]);
 
   async function exportAll() {
     setBusy(true);
@@ -358,9 +404,6 @@ export default function TerritoryPlanner({ username }) {
     }
   }
 
-  if (loading) {
-    return <main className="tp-screen"><article><h1>Loading territories…</h1></article></main>;
-  }
   if (loadError) {
     return (
       <main className="tp-screen">
@@ -373,8 +416,15 @@ export default function TerritoryPlanner({ username }) {
     );
   }
 
+  const emptyTitle = queryText
+    ? `No zips match "${queryText.slice(0, 80)}".`
+    : 'No zips match these filters.';
+  const emptyHint = queryText
+    ? 'Try a zip, city, market, or intern name.'
+    : 'Clear a filter or lower the minimum score.';
+
   return (
-    <main className="tp">
+    <main className="tp" data-detail={activeRow ? 'open' : 'closed'} data-bulk={selected.size > 0 ? 'true' : 'false'} data-view={view}>
       <header className="tp-header">
         <div className="tp-brand">
           <img src="/cwp-logo.png" alt="College Works" />
@@ -389,7 +439,7 @@ export default function TerritoryPlanner({ username }) {
             <button type="button" className="tp-btn" aria-pressed={view === 'list'} onClick={() => setView('list')}>List</button>
           </div>
           <form action="/api/territory/logout" method="POST">
-            <button type="submit" className="tp-btn">Log out</button>
+            <button type="submit" className="tp-btn tp-logout">Log out</button>
           </form>
         </div>
       </header>
@@ -406,7 +456,7 @@ export default function TerritoryPlanner({ username }) {
           onClick={() => setMarket('')}
         >
           <b>All markets</b>
-          <span>{summary.totals.filled.toLocaleString('en-US')} filled · {summary.totals.unfilled.toLocaleString('en-US')} unfilled · {summary.totals.notThisYear.toLocaleString('en-US')} not this year</span>
+          <span>{countLine(summary.totals)}</span>
         </button>
         {summary.markets.map((group) => (
           <button
@@ -417,12 +467,20 @@ export default function TerritoryPlanner({ username }) {
             onClick={() => setMarket((current) => (current === group.market ? '' : group.market))}
           >
             <b>{group.market}</b>
-            <span>{group.filled} filled · {group.unfilled} open · {group.notThisYear} skip · avg {group.avg ?? '—'}</span>
+            <span>{countLine(group, true)}</span>
           </button>
         ))}
       </div>
 
-      <div className="tp-filters">
+      <div className="tp-filters" data-open={filtersOpen ? 'true' : 'false'}>
+        <button
+          type="button"
+          className="tp-btn tp-filters-toggle"
+          aria-expanded={filtersOpen}
+          onClick={() => setFiltersOpen((open) => !open)}
+        >
+          {filtersOpen ? 'Hide filters' : 'Filters'}{activeFilterCount ? ` · ${activeFilterCount}` : ''}
+        </button>
         <div className="tp-field">
           <label htmlFor="tp-market">Market</label>
           <select id="tp-market" value={market} onChange={(event) => setMarket(event.target.value)}>
@@ -454,32 +512,20 @@ export default function TerritoryPlanner({ username }) {
           <input type="checkbox" checked={residentialOnly} onChange={(event) => setResidentialOnly(event.target.checked)} />
           Residential only
         </label>
-        <div className="tp-field">
+        <div className="tp-field tp-search-field">
           <label htmlFor="tp-search">Search</label>
-          <input id="tp-search" type="search" value={query} placeholder="Zip, place, intern" onChange={(event) => setQuery(event.target.value)} />
+          <input id="tp-search" type="search" value={query} placeholder="Zip, place, market, intern" onChange={(event) => setQuery(event.target.value)} />
         </div>
         <div className="tp-actions">
-          <button
-            type="button"
-            className="tp-btn"
-            onClick={() => {
-              setStatus('unfilled');
-              setMinScore(0);
-              setSortKey('score');
-              setSortDir('desc');
-              if (window.innerWidth < 960) setView('list');
-            }}
-          >
-            Best unfilled
-          </button>
+          <button type="button" className="tp-btn tp-best" onClick={showBestUnfilled}>Best unfilled</button>
           <button type="button" className="tp-btn" onClick={() => setImportOpen(true)}>Import CSV</button>
-          <button type="button" className="tp-btn" disabled={busy} onClick={exportAll}>Export all</button>
+          <button type="button" className="tp-btn" disabled={busy} onClick={exportAll}>Export all zips</button>
           <button
             type="button"
             className="tp-btn"
             onClick={() => downloadBlob(new Blob([toCsv(filtered)], { type: 'text/csv;charset=utf-8' }), 'territory-list.csv')}
           >
-            Export list
+            Export filtered list
           </button>
         </div>
       </div>
@@ -488,6 +534,9 @@ export default function TerritoryPlanner({ username }) {
         <section className="tp-list-pane" aria-label="Zip list">
           <ZipList
             rows={filtered}
+            loading={loading}
+            emptyTitle={emptyTitle}
+            emptyHint={emptyHint}
             selected={selected}
             active={active}
             sortKey={sortKey}
@@ -539,9 +588,11 @@ export default function TerritoryPlanner({ username }) {
             selectMode={selectMode}
             bounds={bounds}
             fitNonce={fitNonce}
+            fitRequest={fitRequest}
             focusNonce={focus?.nonce || 0}
             focusZcta={focus?.zcta || null}
-            layoutKey={`${view}-${active ? 'open' : 'shut'}`}
+            detailOpen={Boolean(activeRow)}
+            layoutKey={`${view}-${active ? 'open' : 'shut'}-${filtersOpen ? 'filters' : 'compact'}`}
             onZipClick={onZipClick}
             onBoxSelect={onBoxSelect}
             onGeometry={setGeometry}
@@ -587,7 +638,7 @@ export default function TerritoryPlanner({ username }) {
       </div>
 
       {selected.size > 0 ? (
-        <div className="tp-bulk" role="region" aria-label="Bulk status">
+        <div className="tp-bulk" role="region" aria-label="Bulk status" ref={bulkRef}>
           <strong>{selected.size.toLocaleString('en-US')} selected</strong>
           <button type="button" className="primary" disabled={busy} onClick={() => applyStatus('filled', [...selected])}>Filled</button>
           <button type="button" disabled={busy} onClick={() => applyStatus('unfilled', [...selected])}>Unfilled</button>
@@ -620,7 +671,7 @@ function prevAnchor(rows, selected, index) {
   return index;
 }
 
-function ZipList({ rows, selected, active, sortKey, sortDir, onSort, onToggle, onToggleAll, onOpen }) {
+function ZipList({ rows, loading, emptyTitle, emptyHint, selected, active, sortKey, sortDir, onSort, onToggle, onToggleAll, onOpen }) {
   const scrollerRef = useRef(null);
   const headRef = useRef(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -636,16 +687,31 @@ function ZipList({ rows, selected, active, sortKey, sortDir, onSort, onToggle, o
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [loading, rows.length]);
 
   useEffect(() => {
     if (headRef.current) headRef.current.indeterminate = someChecked && !allChecked;
   }, [someChecked, allChecked]);
 
-  const start = Math.max(0, Math.floor((scrollTop - 40) / ROW_HEIGHT) - 8);
+  const start = Math.max(0, Math.floor((scrollTop - LIST_HEAD) / ROW_HEIGHT) - 8);
   const count = Math.ceil(height / ROW_HEIGHT) + 16;
   const slice = rows.slice(start, start + count);
   const mark = (key) => (sortKey === key ? (sortDir === 'asc' ? ' ↑' : ' ↓') : '');
+
+  if (loading) {
+    return <div className="tp-empty-list" role="status"><p>Loading zip data…</p></div>;
+  }
+  if (!rows.length) {
+    return (
+      <>
+        <div className="tp-list-meta">0 zips</div>
+        <div className="tp-empty-list" role="status">
+          <p>{emptyTitle}</p>
+          <p>{emptyHint}</p>
+        </div>
+      </>
+    );
+  }
 
   return (
     <>
@@ -688,11 +754,19 @@ function ZipList({ rows, selected, active, sortKey, sortDir, onSort, onToggle, o
                     {row.score == null ? '—' : Math.round(Number(row.score))}
                   </div>
                 </button>
-                <button type="button" className="open" onClick={() => onOpen(row.zcta)}>
+                <button
+                  type="button"
+                  className="open"
+                  title={[row.placeName, row.zcta, row.state, row.internName].filter(Boolean).join(' · ') || row.zcta}
+                  onClick={() => onOpen(row.zcta)}
+                >
                   <div className="place">{row.placeName || `Zip ${row.zcta}`}</div>
-                  <div className="meta">{row.zcta}{row.internName ? ` · ${row.internName}` : ''}</div>
+                  <div className="meta">{row.zcta}{row.state ? ` · ${row.state}` : ''}{row.internName ? ` · ${row.internName}` : ''}</div>
                 </button>
-                <div className="market tp-col-market">{row.market}</div>
+                <div className="market tp-col-market" title={`Market: ${row.market || 'Unassigned'}. State: ${row.state || '—'}`}>
+                  <div className="name">{row.market || 'Unassigned'}</div>
+                  <div className="meta">State {row.state || '—'}</div>
+                </div>
                 <div className="tp-status">
                   <span className="tp-dot" style={{ '--c': STATUS_COLOR[row.status] || STATUS_COLOR.unfilled }} />
                   {STATUS_LABEL[row.status] || 'Unfilled'}
@@ -707,23 +781,61 @@ function ZipList({ rows, selected, active, sortKey, sortDir, onSort, onToggle, o
 }
 
 function Legend({ mode, showColleges, showStores, geometry }) {
+  const [open, setOpen] = useState(true);
+  const [ready, setReady] = useState(false);
+  const [dotInfo, setDotInfo] = useState(false);
+  useEffect(() => {
+    if (window.matchMedia('(max-width: 959px)').matches) setOpen(false);
+    setReady(true);
+  }, []);
+  const title = mode === 'status' ? 'Status' : mode === 'score' ? 'Score' : 'Score and status';
+  const dots = geometry?.circles || 0;
   return (
-    <div className="tp-legend">
-      <strong>{mode === 'status' ? 'Status' : mode === 'score' ? 'Score' : 'Score and status'}</strong>
-      {mode === 'status' ? (
-        Object.entries(STATUS_LABEL).map(([id, label]) => (
-          <div key={id} className="tp-swatch"><span className="tp-dot" style={{ '--c': STATUS_COLOR[id] }} />{label}</div>
-        ))
-      ) : (
-        <>
-          <div className="tp-heat" />
-          <div className="tp-heat-labels"><span>0</span><span>100</span></div>
-          {mode === 'combined' ? <div className="tp-swatch">Outline shows filled, unfilled, or not this year.</div> : null}
-        </>
-      )}
-      {showColleges ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#6D28D9' }} />College, sized by enrollment</div> : null}
-      {showStores ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#0F766E' }} />Sherwin-Williams</div> : null}
-      {geometry?.circles ? <div className="tp-swatch">{geometry.circles.toLocaleString('en-US')} zips use a dot because no boundary was available.</div> : null}
+    <div className={`tp-legend${open ? ' is-open' : ''}${ready ? ' is-ready' : ''}`}>
+      <button type="button" className="tp-legend-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        <span>{title}</span>
+        <span className="tp-legend-pips" aria-hidden="true">
+          {Object.entries(STATUS_COLOR).map(([id, color]) => <i key={id} style={{ background: color }} />)}
+        </span>
+      </button>
+      {open ? (
+        <div className="tp-legend-body">
+          {mode === 'status' ? (
+            Object.entries(STATUS_LABEL).map(([id, label]) => (
+              <div key={id} className="tp-swatch"><span className="tp-dot" style={{ '--c': STATUS_COLOR[id] }} />{label}</div>
+            ))
+          ) : (
+            <>
+              <div className="tp-heat" />
+              <div className="tp-heat-labels"><span>0</span><span>100</span></div>
+              {mode === 'combined' ? (
+                <>
+                  <p className="tp-legend-note">Fill is the score. Outline is the status.</p>
+                  {Object.entries(STATUS_LABEL).map(([id, label]) => (
+                    <div key={id} className="tp-swatch">
+                      <span className="tp-outline-swatch" style={{ '--c': STATUS_OUTLINE[id] }} />
+                      {label}
+                    </div>
+                  ))}
+                </>
+              ) : null}
+            </>
+          )}
+          {mode !== 'status' ? (
+            <div className="tp-swatch"><span className="tp-dot tp-dot-ring" style={{ '--c': STATUS_COLOR.filled }} />Filled marker</div>
+          ) : null}
+          {showColleges ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#6D28D9' }} />College, sized by enrollment</div> : null}
+          {showStores ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#0F766E' }} />Sherwin-Williams</div> : null}
+          {dots > 0 ? (
+            <>
+              <button type="button" className="tp-info" aria-expanded={dotInfo} onClick={() => setDotInfo((value) => !value)}>
+                {dots.toLocaleString('en-US')} dots
+              </button>
+              {dotInfo ? <p className="tp-legend-note">These zips use a dot because no boundary was available.</p> : null}
+            </>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -769,8 +881,11 @@ function ZipDetail({ row, busy, onClose, onSave }) {
       <div className="tp-grab" />
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
         <div>
-          <div className="tp-kicker">{row.market || 'No market'} · {row.state || '—'}</div>
-          <h2>{row.placeName || `Zip ${row.zcta}`}</h2>
+          <div className="tp-kicker">Market {row.market || 'Unassigned'} · State {row.state || '—'}</div>
+          <h2>
+            <span>{row.placeName || 'Zip'}</span>
+            <span className="tp-zip">{row.zcta}</span>
+          </h2>
         </div>
         <button type="button" className="tp-btn" onClick={onClose} aria-label="Close">Close</button>
       </div>
@@ -783,16 +898,16 @@ function ZipDetail({ row, busy, onClose, onSave }) {
         {row.score == null ? '—' : Math.round(score)}
       </div>
       <div className="tp-meter" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, score || 0))}%` }} /></div>
-      <dl className="tp-stats">
-        <div><dt>Home value vs state</dt><dd>{formatRatio(row.homeValueRatio)}</dd></div>
-        <div><dt>Median home value</dt><dd>{formatMoney(row.medianHomeValue)}</dd></div>
-        <div><dt>Median income</dt><dd>{formatMoney(row.medianIncome)}</dd></div>
-        <div><dt>Housing units</dt><dd>{formatNumber(row.housingUnits)}</dd></div>
-        <div><dt>Owner-occupied</dt><dd>{formatNumber(row.ownerOccupiedUnits)}</dd></div>
-        <div><dt>Owner homes within 10 mi</dt><dd>{formatNumber(row.ownerHomes10mi)}</dd></div>
-        <div><dt>Nearest Sherwin-Williams</dt><dd>{formatMiles(row.swMiles)}</dd></div>
-        <div><dt>Nearest 4-year college</dt><dd>{formatMiles(row.collegeMiles)}{row.nearestCollege ? ` · ${row.nearestCollege}` : ''}</dd></div>
-      </dl>
+      <p className="tp-score-caption">Each part is worth 25 points.</p>
+      <div className="tp-parts">
+        {scoreBreakdown(row).map((part) => (
+          <div key={part.id} className="tp-part">
+            <span>{part.label}</span>
+            <b>{part.points == null ? '—' : `${Math.round(part.points)}/25`}</b>
+            <small>{part.hint}</small>
+          </div>
+        ))}
+      </div>
       <label>Status</label>
       <div className="tp-seg">
         {Object.entries(STATUS_LABEL).map(([id, label]) => (
@@ -820,6 +935,16 @@ function ZipDetail({ row, busy, onClose, onSave }) {
         maxLength={4000}
         onChange={(event) => setDraft((current) => ({ ...current, notes: event.target.value }))}
       />
+      <dl className="tp-stats">
+        <div><dt>Home value vs state</dt><dd>{formatRatio(row.homeValueRatio)}</dd></div>
+        <div><dt>Median home value</dt><dd>{formatMoney(row.medianHomeValue)}</dd></div>
+        <div><dt>Median income</dt><dd>{formatMoney(row.medianIncome)}</dd></div>
+        <div><dt>Housing units</dt><dd>{formatNumber(row.housingUnits)}</dd></div>
+        <div><dt>Owner-occupied</dt><dd>{formatNumber(row.ownerOccupiedUnits)}</dd></div>
+        <div><dt>Owner homes within 10 mi</dt><dd>{formatNumber(row.ownerHomes10mi)}</dd></div>
+        <div><dt>Nearest Sherwin-Williams</dt><dd>{formatMiles(row.swMiles)}</dd></div>
+        <div><dt>Nearest 4-year college</dt><dd>{formatMiles(row.collegeMiles)}{row.nearestCollege ? ` · ${row.nearestCollege}` : ''}</dd></div>
+      </dl>
       </div>
       <div className="row-actions">
         <button type="submit" className="primary" disabled={!dirty || busy}>{busy ? 'Saving…' : 'Save'}</button>
@@ -864,7 +989,19 @@ function ImportDialog({ busy, onClose, onCommit }) {
         onMouseDown={(event) => event.stopPropagation()}
       >
         <h2 id="tp-import-title">Import CSV</h2>
-        <p>Columns: zip, status, and optionally intern_name and notes. Status is filled, unfilled, or not_this_year.</p>
+        <p>
+          This updates status, intern, and notes for zips already on the map.
+          It does not add zips or change scores.
+        </p>
+        <p>The file needs a header row. <b>zip</b> and <b>status</b> are required. <b>intern_name</b> and <b>notes</b> are optional.</p>
+        <ul>
+          <li><b>zip</b> — five digits, for example 80202</li>
+          <li><b>status</b> — filled (Filled), unfilled (Unfilled), or not_this_year (Not this year)</li>
+          <li><b>intern_name</b> — the intern in that zip, if there is one</li>
+          <li><b>notes</b> — a hire note, if there is one</li>
+        </ul>
+        <p>Example:</p>
+        <pre className="tp-example">{IMPORT_EXAMPLE}</pre>
         <input
           type="file"
           accept=".csv,text/csv,text/plain"
