@@ -4,20 +4,20 @@ const nextConfig = {
   async headers() {
     return [
       {
-        source: '/territory/zcta.json',
+        source: '/boundaries/:path*',
         headers: [
           {
             key: 'Cache-Control',
-            value: 'public, max-age=86400, stale-while-revalidate=604800',
+            value: 'public, max-age=31536000, immutable',
           },
         ],
       },
       {
-        source: '/territory/maplibre-gl-csp-worker.js',
+        source: '/geography/:path*',
         headers: [
           {
             key: 'Cache-Control',
-            value: 'public, max-age=86400, stale-while-revalidate=604800',
+            value: 'public, max-age=31536000, immutable',
           },
         ],
       },

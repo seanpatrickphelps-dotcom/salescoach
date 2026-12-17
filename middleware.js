@@ -15,6 +15,7 @@ function isPublicTerritoryPath(pathname) {
 
 function privateHeaders(response) {
   response.headers.set('X-Robots-Tag', 'noindex, nofollow');
+  response.headers.set('Cache-Control', 'private, no-store');
   return response;
 }
 

@@ -3,8 +3,9 @@
 import { useEffect, useRef, useState } from 'react';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { feature } from 'topojson-client';
-import { combineFilter, searchBlob } from '../../../lib/territory/mapFilter.mjs';
+import { combineFilter, contextFilter, searchBlob, zctaId } from '../../../lib/territory/mapFilter.mjs';
 import { statusLabel } from '../../../lib/territory/status.mjs';
+import { ZCTA_URL } from '../../../lib/territory/zctaUrl.js';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 const EMPTY_STYLE = {
@@ -12,9 +13,11 @@ const EMPTY_STYLE = {
   sources: {},
   layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#e6eef3' } }],
 };
+const STATES_URL = '/geography/us-states-10m.json';
 const USER_LAYERS = ['zip-fill', 'zip-line', 'zip-circle'];
-const FILLED_LAYERS = ['zip-filled-casing', 'zip-filled-mark'];
-const HIT_LAYERS = ['zip-filled-mark', 'zip-fill', 'zip-circle'];
+const CONTEXT_LAYERS = ['zip-fill-context', 'zip-line-context', 'zip-circle-context'];
+const FILLED_LAYERS = ['zip-filled-casing'];
+const HIT_LAYERS = ['zip-fill', 'zip-circle'];
 
 function statusColorExpression() {
   return ['match', ['get', 'status'], 'filled', '#0E9F6E', 'not_this_year', '#C5CDD6', '#004DE1'];
@@ -62,13 +65,6 @@ function lineWidth(mode) {
   ];
 }
 
-function markerOpacity(mode) {
-  if (mode === 'status') {
-    return ['interpolate', ['linear'], ['zoom'], 3, 1, 6.8, 1, 8.4, 0];
-  }
-  return 1;
-}
-
 function propertiesOf(row) {
   return {
     zcta: row.zcta,
@@ -91,12 +87,12 @@ function pointFeature(row) {
 }
 
 function buildCollections(topology, zctas) {
-  const byId = new Map(zctas.map((row) => [row.zcta, row]));
+  const byId = new Map(zctas.map((row) => [zctaId(row.zcta), row]));
   const collection = feature(topology, topology.objects.zcta);
   const polygons = [];
   const seen = new Set();
   for (const item of collection.features) {
-    const id = String(item.id ?? item.properties?.zcta ?? '').padStart(5, '0');
+    const id = zctaId(item.id ?? item.properties?.zcta ?? '');
     const row = byId.get(id);
     if (!row || !item.geometry) continue;
     seen.add(id);
@@ -109,22 +105,17 @@ function buildCollections(topology, zctas) {
   }
   const points = [];
   const pointIds = new Set();
-  const markers = [];
-  const markerIds = new Set();
   for (const row of zctas) {
+    const id = zctaId(row.zcta);
     if (row.lat == null || row.lon == null) continue;
-    markerIds.add(row.zcta);
-    markers.push(pointFeature(row));
-    if (seen.has(row.zcta)) continue;
-    pointIds.add(row.zcta);
-    points.push(pointFeature(row));
+    if (seen.has(id)) continue;
+    pointIds.add(id);
+    points.push(pointFeature({ ...row, zcta: id }));
   }
   return {
     polygons: { type: 'FeatureCollection', features: polygons },
     points: { type: 'FeatureCollection', features: points },
-    markers: { type: 'FeatureCollection', features: markers },
     pointIds,
-    markerIds,
   };
 }
 
@@ -168,19 +159,20 @@ function applyPaint(map, mode) {
   map.setPaintProperty('zip-circle', 'circle-color', fillColor(mode));
   map.setPaintProperty('zip-circle', 'circle-stroke-color', ['match', ['get', 'status'], 'filled', '#064E3B', '#ffffff']);
   map.setPaintProperty('zip-circle', 'circle-stroke-width', ['case', filledClause(), 2.5, 1.25]);
-  if (map.getLayer('zip-filled-mark')) {
-    map.setPaintProperty('zip-filled-mark', 'circle-opacity', markerOpacity(mode));
-  }
 }
 
 function applyFilter(map, filters) {
   const filter = combineFilter(filters, null);
   const filledFilter = combineFilter(filters, filledClause());
+  const context = contextFilter(filters);
   for (const layer of USER_LAYERS) {
     if (map.getLayer(layer)) map.setFilter(layer, filter);
   }
   for (const layer of FILLED_LAYERS) {
     if (map.getLayer(layer)) map.setFilter(layer, filledFilter);
+  }
+  for (const layer of CONTEXT_LAYERS) {
+    if (map.getLayer(layer)) map.setFilter(layer, context);
   }
 }
 
@@ -190,22 +182,19 @@ function setFlag(map, pointIds, id, flag) {
   map.setFeatureState({ source, id }, flag);
 }
 
-function pushStatus(map, pointIds, markerIds, updates) {
+function pushStatus(map, pointIds, updates) {
   if (!updates.length) return;
   const polygonUpdates = [];
   const pointUpdates = [];
-  const markerUpdates = [];
   for (const update of updates) {
+    const id = zctaId(update.zcta);
     const properties = [
       { key: 'status', value: update.status || 'unfilled' },
       { key: 'q', value: update.q || '' },
     ];
-    const diff = { id: update.zcta, addOrUpdateProperties: properties };
-    if (pointIds.has(update.zcta)) pointUpdates.push(diff);
+    const diff = { id, addOrUpdateProperties: properties };
+    if (pointIds.has(id)) pointUpdates.push(diff);
     else polygonUpdates.push(diff);
-    if (markerIds.has(update.zcta)) {
-      markerUpdates.push({ id: update.zcta, addOrUpdateProperties: properties.map((item) => ({ ...item })) });
-    }
   }
   const write = (sourceId, diffs) => {
     const source = map.getSource(sourceId);
@@ -216,7 +205,6 @@ function pushStatus(map, pointIds, markerIds, updates) {
   };
   write('zips', polygonUpdates);
   write('zip-points', pointUpdates);
-  write('zip-markers', markerUpdates);
 }
 
 function loadLabel(state) {
@@ -229,7 +217,7 @@ function loadLabel(state) {
 }
 
 async function readTopology(signal, onProgress) {
-  const response = await fetch('/territory/zcta.json', { signal });
+  const response = await fetch(ZCTA_URL, { signal });
   if (!response.ok) throw new Error('Zip boundaries did not load.');
   if (!response.body) {
     onProgress(null);
@@ -289,7 +277,6 @@ export default function TerritoryMap({
   const mapRef = useRef(null);
   const propsRef = useRef({});
   const pointIdsRef = useRef(new Set());
-  const markerIdsRef = useRef(new Set());
   const statusShadowRef = useRef(new Map());
   const selectedShadowRef = useRef(new Set());
   const lookupRef = useRef(new Map());
@@ -315,6 +302,7 @@ export default function TerritoryMap({
     let cancelled = false;
     let hovered = null;
     let topologyText = '';
+    let statesCollection = null;
     let styleReady = false;
     const finePointer = window.matchMedia('(pointer: fine)').matches;
     const ac = new AbortController();
@@ -335,7 +323,6 @@ export default function TerritoryMap({
         return;
       }
       pointIdsRef.current = built.pointIds;
-      markerIdsRef.current = built.markerIds;
       statusShadowRef.current = new Map(
         propsRef.current.zctas.map((row) => [row.zcta, {
           status: row.status || 'unfilled',
@@ -345,10 +332,54 @@ export default function TerritoryMap({
       const mode = propsRef.current.colorMode;
       map.addSource('zips', { type: 'geojson', data: built.polygons });
       map.addSource('zip-points', { type: 'geojson', data: built.points });
-      map.addSource('zip-markers', { type: 'geojson', data: built.markers });
+      if (statesCollection) map.addSource('states', { type: 'geojson', data: statesCollection });
       const pins = pinCollections(propsRef.current.colleges, propsRef.current.stores);
       map.addSource('colleges', { type: 'geojson', data: pins.colleges });
       map.addSource('stores', { type: 'geojson', data: pins.stores });
+      const context = contextFilter(propsRef.current.filters);
+      map.addLayer({
+        id: 'zip-fill-context',
+        type: 'fill',
+        source: 'zips',
+        filter: context,
+        paint: { 'fill-color': '#C5CDD6', 'fill-opacity': 0.72 },
+      });
+      map.addLayer({
+        id: 'zip-line-context',
+        type: 'line',
+        source: 'zips',
+        filter: context,
+        paint: {
+          'line-color': '#94A3B8',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0.15, 8, 0.45],
+          'line-opacity': 0.45,
+        },
+      });
+      map.addLayer({
+        id: 'zip-circle-context',
+        type: 'circle',
+        source: 'zip-points',
+        filter: context,
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 3, 8, 5, 12, 6],
+          'circle-color': '#C5CDD6',
+          'circle-opacity': 0.7,
+          'circle-stroke-width': 1,
+          'circle-stroke-color': '#94A3B8',
+        },
+      });
+      if (map.getSource('states')) {
+        map.addLayer({
+          id: 'state-outline',
+          type: 'line',
+          source: 'states',
+          paint: {
+            'line-color': '#1E293B',
+            'line-width': ['interpolate', ['linear'], ['zoom'], 3, 1.25, 6, 1.8, 10, 2.4],
+            'line-opacity': 0.9,
+          },
+        });
+      }
       map.addLayer({
         id: 'zip-fill',
         type: 'fill',
@@ -389,19 +420,6 @@ export default function TerritoryMap({
           'circle-opacity': 0.95,
           'circle-stroke-width': ['case', filledClause(), 2.5, 1.25],
           'circle-stroke-color': ['match', ['get', 'status'], 'filled', '#064E3B', '#ffffff'],
-        },
-      });
-      map.addLayer({
-        id: 'zip-filled-mark',
-        type: 'circle',
-        source: 'zip-markers',
-        filter: combineFilter(propsRef.current.filters, filledClause()),
-        paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 3.6, 6, 5.2, 9, 6.5, 13, 8],
-          'circle-color': '#0E9F6E',
-          'circle-opacity': markerOpacity(mode),
-          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 3, 1.7, 8, 2.3],
-          'circle-stroke-color': '#ffffff',
         },
       });
       map.addLayer({
@@ -605,9 +623,23 @@ export default function TerritoryMap({
         }
 
         setLoadState({ phase: 'download', pct: 12 });
-        topologyText = await readTopology(ac.signal, (pct) => {
-          if (!cancelled) setLoadState({ phase: 'download', pct });
-        });
+        const statesPromise = fetch(STATES_URL)
+          .then(async (response) => (response.ok ? response.json() : null))
+          .catch(() => null);
+        const [text, states] = await Promise.all([
+          readTopology(ac.signal, (pct) => {
+            if (!cancelled) setLoadState({ phase: 'download', pct });
+          }),
+          statesPromise,
+        ]);
+        topologyText = text;
+        if (states?.objects?.states) {
+          try {
+            statesCollection = feature(states, states.objects.states);
+          } catch {
+            statesCollection = null;
+          }
+        }
         if (cancelled) return;
         setLoadState({ phase: 'draw', pct: 93 });
         await new Promise((resolve) => setTimeout(resolve, 40));
@@ -664,7 +696,7 @@ export default function TerritoryMap({
         statusShadowRef.current.set(row.zcta, { status, q });
       }
     }
-    pushStatus(map, pointIdsRef.current, markerIdsRef.current, updates);
+    pushStatus(map, pointIdsRef.current, updates);
   }, [statusVersion, sourcesReady, zctas]);
 
   useEffect(() => {
@@ -698,33 +730,51 @@ export default function TerritoryMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !sourcesReady) return;
-    const nextBounds = propsRef.current.bounds;
-    if (!nextBounds) return;
-    const narrow = window.innerWidth < 960;
-    const detail = propsRef.current.detailOpen && !narrow;
-    const padding = {
-      top: narrow ? 108 : 56,
-      right: detail ? 390 : (narrow ? 20 : 48),
-      bottom: narrow ? 64 : 48,
-      left: narrow ? 16 : 24,
-    };
-    const duration = (fitNonce || fitRequest) ? 450 : 0;
     let cancelled = false;
     let tries = 0;
+    let pending = false;
     const attempt = () => {
       if (cancelled || !mapRef.current) return;
       map.resize();
-      const sized = map.getContainer().clientWidth > 0 && map.getContainer().clientHeight > 0;
-      if (!sized && tries < 8) {
-        tries += 1;
-        requestAnimationFrame(attempt);
+      const nextBounds = propsRef.current.bounds;
+      const el = map.getContainer();
+      if (!nextBounds || el.clientWidth < 40 || el.clientHeight < 48) {
+        pending = Boolean(nextBounds);
+        if (tries < 20) {
+          tries += 1;
+          requestAnimationFrame(attempt);
+        }
         return;
       }
-      if (!sized) return;
-      map.fitBounds(nextBounds, { padding, maxZoom: 11, duration });
+      pending = false;
+      const narrow = window.innerWidth < 960;
+      const detail = propsRef.current.detailOpen && !narrow;
+      const maxX = Math.max(8, el.clientWidth / 2 - 16);
+      const maxY = Math.max(8, el.clientHeight / 2 - 16);
+      map.stop();
+      map.fitBounds(nextBounds, {
+        padding: {
+          top: Math.min(narrow ? 56 : 48, maxY),
+          bottom: Math.min(narrow ? 28 : 36, maxY),
+          left: Math.min(12, maxX),
+          right: Math.min(detail ? Math.min(360, el.clientWidth * 0.42) : 20, maxX),
+        },
+        maxZoom: 11,
+        duration: (fitNonce || fitRequest) ? 400 : 0,
+      });
     };
-    requestAnimationFrame(attempt);
-    return () => { cancelled = true; };
+    const onResize = () => {
+      if (!pending || cancelled) return;
+      attempt();
+    };
+    const observer = new ResizeObserver(onResize);
+    observer.observe(map.getContainer());
+    const frame = requestAnimationFrame(attempt);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, [fitNonce, fitRequest, sourcesReady]);
 
   useEffect(() => {

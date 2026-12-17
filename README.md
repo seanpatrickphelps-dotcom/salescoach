@@ -57,6 +57,8 @@ If either Supabase variable is missing, `/territory` loads and the APIs return a
 
 Zip polygons are public-domain Census 2020 ZCTA cartographic boundaries (`cb_2020_us_zcta520_500k`), simplified to about 220 meters and stored in `public/territory/zcta.json`. The file covers Colorado, Illinois, Indiana, Iowa, Kansas, Michigan, Minnesota, Missouri, Nebraska, North Dakota, Ohio, Oklahoma, South Dakota, Wisconsin, Northwest Arkansas (Benton, Washington, Madison, Carroll, Crawford, Sebastian, Boone, and Franklin counties), and Texas ZCTAs whose Census interior point is at or south of 31°N. The map draws only zips the API returns. A zip with no polygon is a circle at its latitude and longitude. Rebuild the file with `node scripts/build-zcta-topology.mjs` (needs network and `npx mapshaper`).
 
+The browser does not request `/territory/zcta.json`. `predev` and `prebuild` copy it to `public/boundaries/zcta-<hash>.json`, and the map loads that content-hashed URL. A new boundary file is a new address, so a stale cached copy cannot stick. That path is outside the login middleware. Login redirects and other gated responses are `Cache-Control: private, no-store`. State outlines are Census cartographic boundaries from the us-atlas `states-10m` file at `public/geography/us-states-10m.json`.
+
 Authenticated routes, all behind the same session as `/territory`:
 
 | Method | Path | Purpose |
