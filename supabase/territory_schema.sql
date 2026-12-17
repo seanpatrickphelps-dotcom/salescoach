@@ -26,6 +26,9 @@ create table if not exists territory_zctas (
   owner_occupied_units integer,
   owner_homes_10mi integer,
   sw_miles numeric,
+  sw_stores_10mi integer,
+  sw_density_10k numeric,
+  hdd numeric,
   college_miles numeric,
   nearest_college text,
   residential boolean,
@@ -38,6 +41,16 @@ create table if not exists territory_zctas (
 alter table territory_zctas add column if not exists median_year_built integer;
 comment on column territory_zctas.median_year_built is
   'Census ACS B25035 median year structure built. 1939 means 1939 or earlier. Null when the estimate is missing.';
+
+alter table territory_zctas add column if not exists sw_stores_10mi integer;
+alter table territory_zctas add column if not exists sw_density_10k numeric;
+alter table territory_zctas add column if not exists hdd numeric;
+comment on column territory_zctas.sw_stores_10mi is
+  'Sherwin-Williams stores within 10 miles. Null on older rows.';
+comment on column territory_zctas.sw_density_10k is
+  'Sherwin-Williams stores within 10 miles per 10,000 owner-occupied homes within 10 miles.';
+comment on column territory_zctas.hdd is
+  'NOAA 1991-2020 annual heating degree days. Null when unavailable.';
 
 create index if not exists territory_zctas_market_idx on territory_zctas (market);
 create index if not exists territory_zctas_state_idx on territory_zctas (state);

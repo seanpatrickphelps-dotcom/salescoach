@@ -1062,7 +1062,7 @@ function ZipDetail({ row, busy, onClose, onSave }) {
         {row.score == null ? '—' : Math.round(score)}
       </div>
       <div className="tp-meter" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, score || 0))}%` }} /></div>
-      <p className="tp-score-caption">50 pts homes · 30 pts home value · 20 pts Sherwin-Williams</p>
+      <p className="tp-score-caption">45 pts homes · 25 pts home value · 20 pts Sherwin-Williams density · 10 pts winter</p>
       <div className="tp-parts">
         {scoreBreakdown(row).map((part) => (
           <div key={part.id} className="tp-part">
