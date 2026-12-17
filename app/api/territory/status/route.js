@@ -16,7 +16,7 @@ export async function PATCH(request) {
     return NextResponse.json({ error: 'Send a JSON body.' }, { status: 400 });
   }
   try {
-    const result = await applyStatusUpdates(body?.updates, auth.user.username);
+    const result = await applyStatusUpdates(body?.updates, auth.user.username, auth.user.allowedStates);
     return NextResponse.json(result, {
       headers: { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' },
     });

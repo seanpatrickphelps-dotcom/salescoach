@@ -166,7 +166,8 @@ function summarize(rows) {
   return { markets, totals };
 }
 
-export default function TerritoryPlanner({ username }) {
+export default function TerritoryPlanner({ username, allowedStates: initialAllowedStates = null }) {
+  const [allowedStates, setAllowedStates] = useState(initialAllowedStates);
   const [zctas, setZctas] = useState([]);
   const [colleges, setColleges] = useState([]);
   const [stores, setStores] = useState([]);
@@ -202,6 +203,7 @@ export default function TerritoryPlanner({ username }) {
   const [importOpen, setImportOpen] = useState(false);
   const summaryRef = useRef(null);
   const skipFitRef = useRef(true);
+  const scopeFitRef = useRef(false);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -212,6 +214,9 @@ export default function TerritoryPlanner({ username }) {
           fetch('/api/territory/pins', { signal: ac.signal }),
         ]);
         const zipBody = await readJson(zipResponse);
+        if (Object.prototype.hasOwnProperty.call(zipBody, 'allowedStates')) {
+          setAllowedStates(zipBody.allowedStates);
+        }
         setZctas(unpackZctas(zipBody));
         setSource(zipBody.source || '');
         setStatusVersion(1);
@@ -268,7 +273,15 @@ export default function TerritoryPlanner({ username }) {
     rows.sort((a, b) => compareRows(a, b, sortKey, sortDir));
     return rows;
   }, [zctas, filters, sortKey, sortDir]);
-  const bounds = useMemo(() => boundsOf(filtered), [filtered]);
+  const bounds = useMemo(
+    () => boundsOf(filtered) || (allowedStates ? boundsOf(zctas) : null),
+    [filtered, allowedStates, zctas]
+  );
+  useEffect(() => {
+    if (!allowedStates?.length || scopeFitRef.current || !zctas.length) return;
+    scopeFitRef.current = true;
+    setFitNonce((value) => value + 1);
+  }, [allowedStates, zctas]);
   useEffect(() => {
     if (skipFitRef.current) {
       skipFitRef.current = false;
@@ -383,7 +396,7 @@ export default function TerritoryPlanner({ username }) {
 
   function clearFilters() {
     setMarket('');
-    setStateFilter('');
+    setStateFilter(allowedStates?.length === 1 ? allowedStates[0] : '');
     setStatus('');
     setMinScore(0);
     setMinHomes(0);
@@ -487,22 +500,30 @@ export default function TerritoryPlanner({ username }) {
       ) : null}
 
       <div className="tp-summary" aria-label="Markets" ref={summaryRef}>
-        <button
-          type="button"
-          className={`tp-chip${market === '' ? ' is-on' : ''}`}
-          aria-pressed={market === ''}
-          onClick={() => setMarket('')}
-        >
-          <b>All markets</b>
-          <span>{countLine(summary.totals)}</span>
-        </button>
+        {summary.markets.length === 1 ? null : (
+          <button
+            type="button"
+            className={`tp-chip${market === '' ? ' is-on' : ''}`}
+            aria-pressed={market === ''}
+            onClick={() => setMarket('')}
+          >
+            <b>All markets</b>
+            <span>{countLine(summary.totals)}</span>
+          </button>
+        )}
         {summary.markets.map((group) => (
           <button
             key={group.market}
             type="button"
-            className={`tp-chip${market === group.market ? ' is-on' : ''}`}
-            aria-pressed={market === group.market}
-            onClick={() => setMarket((current) => (current === group.market ? '' : group.market))}
+            className={`tp-chip${(summary.markets.length === 1 ? market === '' || market === group.market : market === group.market) ? ' is-on' : ''}`}
+            aria-pressed={summary.markets.length === 1 ? market === '' || market === group.market : market === group.market}
+            onClick={() => {
+              if (summary.markets.length === 1) {
+                setMarket(group.market);
+                return;
+              }
+              setMarket((current) => (current === group.market ? '' : group.market));
+            }}
           >
             <b>{group.market}</b>
             <span>{countLine(group, true)}</span>
@@ -521,16 +542,26 @@ export default function TerritoryPlanner({ username }) {
         </button>
         <div className="tp-field">
           <label htmlFor="tp-market">Market</label>
-          <select id="tp-market" value={market} onChange={(event) => setMarket(event.target.value)}>
-            <option value="">All markets</option>
+          <select
+            id="tp-market"
+            value={summary.markets.length === 1 ? summary.markets[0].market : market}
+            disabled={summary.markets.length === 1}
+            onChange={(event) => setMarket(event.target.value)}
+          >
+            {summary.markets.length === 1 ? null : <option value="">All markets</option>}
             {summary.markets.map((group) => <option key={group.market} value={group.market}>{group.market}</option>)}
           </select>
         </div>
         <div className="tp-field">
           <label htmlFor="tp-state">State</label>
-          <select id="tp-state" value={stateFilter} onChange={(event) => setStateFilter(event.target.value)}>
-            <option value="">All states</option>
-            {states.map((code) => <option key={code} value={code}>{code}</option>)}
+          <select
+            id="tp-state"
+            value={allowedStates?.length === 1 ? allowedStates[0] : stateFilter}
+            disabled={allowedStates?.length === 1}
+            onChange={(event) => setStateFilter(event.target.value)}
+          >
+            {allowedStates?.length === 1 ? null : <option value="">All states</option>}
+            {(allowedStates?.length === 1 ? allowedStates : states).map((code) => <option key={code} value={code}>{code}</option>)}
           </select>
         </div>
         <div className="tp-field">

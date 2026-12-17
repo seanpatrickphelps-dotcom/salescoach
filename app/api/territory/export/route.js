@@ -11,7 +11,7 @@ export async function GET() {
   const auth = await requireTerritoryUser();
   if (auth.error) return auth.error;
   try {
-    const zctas = await loadTerritoryZctas();
+    const zctas = await loadTerritoryZctas(auth.user.allowedStates);
     const csv = toCsv(zctas);
     return new NextResponse(csv, {
       headers: {

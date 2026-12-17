@@ -11,10 +11,10 @@ export async function GET() {
   const auth = await requireTerritoryUser();
   if (auth.error) return auth.error;
   try {
-    const zctas = await loadTerritoryZctas();
+    const zctas = await loadTerritoryZctas(auth.user.allowedStates);
     const body = packZctas(zctas);
     return NextResponse.json(
-      { source: dataSource(), count: zctas.length, ...body },
+      { source: dataSource(), count: zctas.length, allowedStates: auth.user.allowedStates, ...body },
       { headers: { 'Cache-Control': 'private, max-age=15', 'X-Robots-Tag': 'noindex, nofollow' } }
     );
   } catch (err) {

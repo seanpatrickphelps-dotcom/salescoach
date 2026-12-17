@@ -10,7 +10,7 @@ export async function GET() {
   const auth = await requireTerritoryUser();
   if (auth.error) return auth.error;
   try {
-    const pins = await loadPins();
+    const pins = await loadPins(auth.user.allowedStates);
     return NextResponse.json(
       { source: dataSource(), ...pins },
       { headers: { 'Cache-Control': 'private, max-age=300', 'X-Robots-Tag': 'noindex, nofollow' } }
