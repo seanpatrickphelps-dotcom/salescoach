@@ -698,33 +698,51 @@ export default function TerritoryMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !sourcesReady) return;
-    const nextBounds = propsRef.current.bounds;
-    if (!nextBounds) return;
-    const narrow = window.innerWidth < 960;
-    const detail = propsRef.current.detailOpen && !narrow;
-    const padding = {
-      top: narrow ? 108 : 56,
-      right: detail ? 390 : (narrow ? 20 : 48),
-      bottom: narrow ? 64 : 48,
-      left: narrow ? 16 : 24,
-    };
-    const duration = (fitNonce || fitRequest) ? 450 : 0;
     let cancelled = false;
     let tries = 0;
+    let pending = false;
     const attempt = () => {
       if (cancelled || !mapRef.current) return;
       map.resize();
-      const sized = map.getContainer().clientWidth > 0 && map.getContainer().clientHeight > 0;
-      if (!sized && tries < 8) {
-        tries += 1;
-        requestAnimationFrame(attempt);
+      const nextBounds = propsRef.current.bounds;
+      const el = map.getContainer();
+      if (!nextBounds || el.clientWidth < 40 || el.clientHeight < 48) {
+        pending = Boolean(nextBounds);
+        if (tries < 20) {
+          tries += 1;
+          requestAnimationFrame(attempt);
+        }
         return;
       }
-      if (!sized) return;
-      map.fitBounds(nextBounds, { padding, maxZoom: 11, duration });
+      pending = false;
+      const narrow = window.innerWidth < 960;
+      const detail = propsRef.current.detailOpen && !narrow;
+      const maxX = Math.max(8, el.clientWidth / 2 - 16);
+      const maxY = Math.max(8, el.clientHeight / 2 - 16);
+      map.stop();
+      map.fitBounds(nextBounds, {
+        padding: {
+          top: Math.min(narrow ? 56 : 48, maxY),
+          bottom: Math.min(narrow ? 28 : 36, maxY),
+          left: Math.min(12, maxX),
+          right: Math.min(detail ? Math.min(360, el.clientWidth * 0.42) : 20, maxX),
+        },
+        maxZoom: 11,
+        duration: (fitNonce || fitRequest) ? 400 : 0,
+      });
     };
-    requestAnimationFrame(attempt);
-    return () => { cancelled = true; };
+    const onResize = () => {
+      if (!pending || cancelled) return;
+      attempt();
+    };
+    const observer = new ResizeObserver(onResize);
+    observer.observe(map.getContainer());
+    const frame = requestAnimationFrame(attempt);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
   }, [fitNonce, fitRequest, sourcesReady]);
 
   useEffect(() => {

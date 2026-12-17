@@ -110,15 +110,6 @@ function countLine(group, withAverage) {
   return withAverage ? `${text} · avg ${group.avg ?? '—'}` : text;
 }
 
-function useDebounced(value, delay) {
-  const [current, setCurrent] = useState(value);
-  useEffect(() => {
-    const id = setTimeout(() => setCurrent(value), delay);
-    return () => clearTimeout(id);
-  }, [value, delay]);
-  return current;
-}
-
 function compareRows(a, b, key, direction) {
   const sign = direction === 'asc' ? 1 : -1;
   const left = a[key];
@@ -194,6 +185,8 @@ export default function TerritoryPlanner({ username }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [importOpen, setImportOpen] = useState(false);
+  const summaryRef = useRef(null);
+  const skipFitRef = useRef(true);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -252,14 +245,24 @@ export default function TerritoryPlanner({ username }) {
     return rows;
   }, [zctas, filters, sortKey, sortDir]);
   const bounds = useMemo(() => boundsOf(filtered), [filtered]);
-  const zoomQuery = useDebounced(queryText, 300);
-  const zoomKey = `${market}|${stateFilter}|${zoomQuery}`;
-  const zoomKeyRef = useRef(zoomKey);
   useEffect(() => {
-    if (zoomKeyRef.current === zoomKey) return;
-    zoomKeyRef.current = zoomKey;
-    setFitRequest((value) => value + 1);
-  }, [zoomKey]);
+    if (skipFitRef.current) {
+      skipFitRef.current = false;
+      return undefined;
+    }
+    // Search settles after typing. Market and state fit on the next frame.
+    const delay = queryText ? 280 : 0;
+    const id = setTimeout(() => setFitRequest((value) => value + 1), delay);
+    return () => clearTimeout(id);
+  }, [market, stateFilter, queryText]);
+  useEffect(() => {
+    const root = summaryRef.current;
+    if (!root) return;
+    const chip = root.querySelector('.tp-chip.is-on');
+    if (!chip) return;
+    const left = chip.offsetLeft - (root.clientWidth - chip.offsetWidth) / 2;
+    root.scrollLeft = Math.max(0, left);
+  }, [market, summary.markets.length]);
   const activeFilterCount = [market, stateFilter, status, minScore > 0, residentialOnly === false, queryText].filter(Boolean).length;
   const states = useMemo(
     () => [...new Set(zctas.map((row) => row.state).filter(Boolean))].sort(),
@@ -448,10 +451,10 @@ export default function TerritoryPlanner({ username }) {
         <div className="tp-sample">Sample map. Scores and statuses are fake. Connect Supabase to load real territories.</div>
       ) : null}
 
-      <div className="tp-summary" aria-label="Markets">
+      <div className="tp-summary" aria-label="Markets" ref={summaryRef}>
         <button
           type="button"
-          className="tp-chip"
+          className={`tp-chip${market === '' ? ' is-on' : ''}`}
           aria-pressed={market === ''}
           onClick={() => setMarket('')}
         >
@@ -462,7 +465,7 @@ export default function TerritoryPlanner({ username }) {
           <button
             key={group.market}
             type="button"
-            className="tp-chip"
+            className={`tp-chip${market === group.market ? ' is-on' : ''}`}
             aria-pressed={market === group.market}
             onClick={() => setMarket((current) => (current === group.market ? '' : group.market))}
           >
@@ -528,6 +531,21 @@ export default function TerritoryPlanner({ username }) {
             Export filtered list
           </button>
         </div>
+      </div>
+
+      <div className="tp-modebar" role="group" aria-label="Map colors">
+        {[['status', 'Status'], ['score', 'Score'], ['combined', 'Both']].map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className="tp-btn"
+            data-color-mode={id}
+            aria-pressed={colorMode === id}
+            onClick={() => setColorMode(id)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
 
       <div className="tp-workspace" data-view={view}>
@@ -599,7 +617,16 @@ export default function TerritoryPlanner({ username }) {
           />
           <div className="tp-map-tools">
             {[['status', 'Status'], ['score', 'Score'], ['combined', 'Both']].map(([id, label]) => (
-              <button key={id} type="button" className="tp-btn" aria-pressed={colorMode === id} onClick={() => setColorMode(id)}>{label}</button>
+              <button
+                key={id}
+                type="button"
+                className="tp-btn tp-mode"
+                data-color-mode={id}
+                aria-pressed={colorMode === id}
+                onClick={() => setColorMode(id)}
+              >
+                {label}
+              </button>
             ))}
             <button type="button" className="tp-btn" aria-pressed={showColleges} onClick={() => setShowColleges((value) => !value)}>Colleges</button>
             <button type="button" className="tp-btn" aria-pressed={showStores} onClick={() => setShowStores((value) => !value)}>Sherwin-Williams</button>
