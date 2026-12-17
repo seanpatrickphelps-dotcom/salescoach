@@ -5,6 +5,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import { feature } from 'topojson-client';
 import { combineFilter, contextFilter, searchBlob, zctaId } from '../../../lib/territory/mapFilter.mjs';
 import { statusLabel } from '../../../lib/territory/status.mjs';
+import { DETAIL_MIN_ZOOM, OVERVIEW_MAX_ZOOM, simplifyPolygons, ZIP_BOUNDARY_TOLERANCE } from '../../../lib/territory/zipSource.mjs';
 import { ZCTA_URL } from '../../../lib/territory/zctaUrl.js';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
@@ -14,10 +15,14 @@ const EMPTY_STYLE = {
   layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#e6eef3' } }],
 };
 const STATES_URL = '/geography/us-states-10m.json';
-const USER_LAYERS = ['zip-fill', 'zip-line', 'zip-circle'];
-const CONTEXT_LAYERS = ['zip-fill-context', 'zip-line-context', 'zip-circle-context'];
-const FILLED_LAYERS = ['zip-filled-casing'];
-const HIT_LAYERS = ['zip-fill', 'zip-circle'];
+const USER_LAYERS = ['zip-fill-overview', 'zip-line-overview', 'zip-fill', 'zip-line', 'zip-circle'];
+const CONTEXT_LAYERS = [
+  'zip-fill-context-overview', 'zip-line-context-overview',
+  'zip-fill-context', 'zip-line-context', 'zip-circle-context',
+];
+const FILLED_LAYERS = ['zip-filled-casing-overview', 'zip-filled-casing'];
+const HIT_LAYERS = ['zip-fill-overview', 'zip-fill', 'zip-circle'];
+const POLYGON_SOURCES = ['zips-overview', 'zips'];
 
 function statusColorExpression() {
   return ['match', ['get', 'status'], 'filled', '#0E9F6E', 'not_this_year', '#C5CDD6', '#004DE1'];
@@ -50,12 +55,13 @@ function filledClause() {
 }
 
 function lineWidth(mode) {
+  // Keep the overview stroke thinner than a small zip, or round joins paint a dot.
   const strong = mode === 'status'
-    ? ['interpolate', ['linear'], ['zoom'], 3, 1.4, 7, 2.2, 12, 3]
-    : ['interpolate', ['linear'], ['zoom'], 3, 1.8, 7, 2.8, 12, 3.6];
+    ? ['interpolate', ['linear'], ['zoom'], 3, 0.35, 5, 1.2, 7, 2.2, 12, 3]
+    : ['interpolate', ['linear'], ['zoom'], 3, 0.45, 5, 1.4, 7, 2.8, 12, 3.6];
   const base = mode === 'status'
-    ? ['interpolate', ['linear'], ['zoom'], 3, 0.4, 7, 0.8, 12, 1.2]
-    : ['interpolate', ['linear'], ['zoom'], 3, 1.15, 7, 1.7, 12, 2.3];
+    ? ['interpolate', ['linear'], ['zoom'], 3, 0.15, 5, 0.45, 7, 0.8, 12, 1.2]
+    : ['interpolate', ['linear'], ['zoom'], 3, 0.25, 5, 0.9, 7, 1.7, 12, 2.3];
   return [
     'case',
     ['boolean', ['feature-state', 'selected'], false], 3.4,
@@ -152,10 +158,16 @@ function pinCollections(colleges, stores) {
 }
 
 function applyPaint(map, mode) {
-  if (!map.getLayer('zip-fill')) return;
-  map.setPaintProperty('zip-fill', 'fill-color', fillColor(mode));
-  map.setPaintProperty('zip-line', 'line-color', lineColor(mode));
-  map.setPaintProperty('zip-line', 'line-width', lineWidth(mode));
+  if (!map.getLayer('zip-fill') && !map.getLayer('zip-fill-overview')) return;
+  for (const suffix of ['-overview', '']) {
+    const fill = `zip-fill${suffix}`;
+    const line = `zip-line${suffix}`;
+    if (!map.getLayer(fill)) continue;
+    map.setPaintProperty(fill, 'fill-color', fillColor(mode));
+    map.setPaintProperty(line, 'line-color', lineColor(mode));
+    map.setPaintProperty(line, 'line-width', lineWidth(mode));
+  }
+  if (!map.getLayer('zip-circle')) return;
   map.setPaintProperty('zip-circle', 'circle-color', fillColor(mode));
   map.setPaintProperty('zip-circle', 'circle-stroke-color', ['match', ['get', 'status'], 'filled', '#064E3B', '#ffffff']);
   map.setPaintProperty('zip-circle', 'circle-stroke-width', ['case', filledClause(), 2.5, 1.25]);
@@ -177,9 +189,10 @@ function applyFilter(map, filters) {
 }
 
 function setFlag(map, pointIds, id, flag) {
-  const source = pointIds.has(id) ? 'zip-points' : 'zips';
-  if (!map.getSource(source)) return;
-  map.setFeatureState({ source, id }, flag);
+  const sources = pointIds.has(id) ? ['zip-points'] : POLYGON_SOURCES;
+  for (const source of sources) {
+    if (map.getSource(source)) map.setFeatureState({ source, id }, flag);
+  }
 }
 
 function pushStatus(map, pointIds, updates) {
@@ -203,8 +216,72 @@ function pushStatus(map, pointIds, updates) {
       source.updateData({ update: diffs.slice(i, i + 1500) });
     }
   };
+  write('zips-overview', polygonUpdates);
   write('zips', polygonUpdates);
   write('zip-points', pointUpdates);
+}
+
+function addPolygonLayers(map, source, overview, part, mode, filters, beforeId) {
+  const zoom = overview ? { maxzoom: OVERVIEW_MAX_ZOOM } : { minzoom: DETAIL_MIN_ZOOM };
+  const id = (name) => (overview ? `${name}-overview` : name);
+  const place = (layer) => map.addLayer(layer, beforeId);
+  if (part === 'context') {
+    const context = contextFilter(filters);
+    place({
+      id: id('zip-fill-context'),
+      type: 'fill',
+      source,
+      ...zoom,
+      filter: context,
+      paint: { 'fill-color': '#C5CDD6', 'fill-opacity': 0.72 },
+    });
+    place({
+      id: id('zip-line-context'),
+      type: 'line',
+      source,
+      ...zoom,
+      filter: context,
+      paint: {
+        'line-color': '#94A3B8',
+        'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0.15, 8, 0.45],
+        'line-opacity': 0.45,
+      },
+    });
+    return;
+  }
+  place({
+    id: id('zip-fill'),
+    type: 'fill',
+    source,
+    ...zoom,
+    paint: { 'fill-color': fillColor(mode), 'fill-opacity': 0.86 },
+  });
+  place({
+    id: id('zip-filled-casing'),
+    type: 'line',
+    source,
+    ...zoom,
+    filter: combineFilter(filters, filledClause()),
+    paint: {
+      'line-color': '#ffffff',
+      'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0, 5, 2.4, 8, 4.4, 12, 6],
+      'line-opacity': 0.95,
+      'line-join': 'miter',
+      'line-cap': 'butt',
+    },
+  });
+  place({
+    id: id('zip-line'),
+    type: 'line',
+    source,
+    ...zoom,
+    paint: {
+      'line-color': lineColor(mode),
+      'line-width': lineWidth(mode),
+      'line-join': 'miter',
+      'line-cap': 'butt',
+    },
+  });
 }
 
 function loadLabel(state) {
@@ -309,7 +386,7 @@ export default function TerritoryMap({
 
     const tryAddLayers = () => {
       if (cancelled || !map || !topologyText || !styleReady) return;
-      if (map.getSource('zips')) return;
+      if (map.getSource('zips-overview')) return;
       if (!propsRef.current.zctas?.length) {
         setLoadState({ phase: 'wait', pct: 90 });
         return;
@@ -330,44 +407,19 @@ export default function TerritoryMap({
         }])
       );
       const mode = propsRef.current.colorMode;
-      map.addSource('zips', { type: 'geojson', data: built.polygons });
+      const filters = propsRef.current.filters;
+      map.addSource('zips-overview', {
+        type: 'geojson',
+        data: simplifyPolygons(built.polygons),
+        tolerance: ZIP_BOUNDARY_TOLERANCE,
+        buffer: 64,
+      });
       map.addSource('zip-points', { type: 'geojson', data: built.points });
       if (statesCollection) map.addSource('states', { type: 'geojson', data: statesCollection });
       const pins = pinCollections(propsRef.current.colleges, propsRef.current.stores);
       map.addSource('colleges', { type: 'geojson', data: pins.colleges });
       map.addSource('stores', { type: 'geojson', data: pins.stores });
-      const context = contextFilter(propsRef.current.filters);
-      map.addLayer({
-        id: 'zip-fill-context',
-        type: 'fill',
-        source: 'zips',
-        filter: context,
-        paint: { 'fill-color': '#C5CDD6', 'fill-opacity': 0.72 },
-      });
-      map.addLayer({
-        id: 'zip-line-context',
-        type: 'line',
-        source: 'zips',
-        filter: context,
-        paint: {
-          'line-color': '#94A3B8',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0.15, 8, 0.45],
-          'line-opacity': 0.45,
-        },
-      });
-      map.addLayer({
-        id: 'zip-circle-context',
-        type: 'circle',
-        source: 'zip-points',
-        filter: context,
-        paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 3, 8, 5, 12, 6],
-          'circle-color': '#C5CDD6',
-          'circle-opacity': 0.7,
-          'circle-stroke-width': 1,
-          'circle-stroke-color': '#94A3B8',
-        },
-      });
+      addPolygonLayers(map, 'zips-overview', true, 'context', mode, filters);
       if (map.getSource('states')) {
         map.addLayer({
           id: 'state-outline',
@@ -380,34 +432,43 @@ export default function TerritoryMap({
           },
         });
       }
-      map.addLayer({
-        id: 'zip-fill',
-        type: 'fill',
-        source: 'zips',
-        paint: { 'fill-color': fillColor(mode), 'fill-opacity': 0.86 },
+      addPolygonLayers(map, 'zips-overview', true, 'fill', mode, filters);
+      let detailAdded = false;
+      const ensureDetail = () => {
+        if (detailAdded || cancelled || map.getSource('zips')) return;
+        detailAdded = true;
+        const currentMode = propsRef.current.colorMode;
+        const currentFilters = propsRef.current.filters;
+        const features = built.polygons.features.map((feature) => {
+          const shadow = statusShadowRef.current.get(feature.id);
+          if (!shadow) return feature;
+          return {
+            ...feature,
+            properties: { ...feature.properties, status: shadow.status, q: shadow.q },
+          };
+        });
+        map.addSource('zips', { type: 'geojson', data: { type: 'FeatureCollection', features } });
+        addPolygonLayers(map, 'zips', false, 'context', currentMode, currentFilters, 'zip-circle-context');
+        addPolygonLayers(map, 'zips', false, 'fill', currentMode, currentFilters, 'zip-circle-context');
+        applyFilter(map, currentFilters);
+        for (const id of propsRef.current.selected) setFlag(map, built.pointIds, id, { selected: true });
+      };
+      map.on('zoom', () => {
+        if (map.getZoom() >= 5) ensureDetail();
       });
+      map.once('idle', ensureDetail);
+      const context = contextFilter(filters);
       map.addLayer({
-        id: 'zip-filled-casing',
-        type: 'line',
-        source: 'zips',
-        filter: combineFilter(propsRef.current.filters, filledClause()),
+        id: 'zip-circle-context',
+        type: 'circle',
+        source: 'zip-points',
+        filter: context,
         paint: {
-          'line-color': '#ffffff',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0.8, 5, 2.4, 8, 4.4, 12, 6],
-          'line-opacity': 0.95,
-          'line-join': 'round',
-          'line-cap': 'round',
-        },
-      });
-      map.addLayer({
-        id: 'zip-line',
-        type: 'line',
-        source: 'zips',
-        paint: {
-          'line-color': lineColor(mode),
-          'line-width': lineWidth(mode),
-          'line-join': 'round',
-          'line-cap': 'round',
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 3, 8, 5, 12, 6],
+          'circle-color': '#C5CDD6',
+          'circle-opacity': 0.7,
+          'circle-stroke-width': 1,
+          'circle-stroke-color': '#94A3B8',
         },
       });
       map.addLayer({
