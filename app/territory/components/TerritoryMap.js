@@ -409,6 +409,7 @@ export default function TerritoryMap({
     let cancelled = false;
     let onContextLost = null;
     let onContextRestored = null;
+    let resizeObserver = null;
     let hovered = null;
     let topologyText = '';
     let topology = null;
@@ -581,6 +582,10 @@ export default function TerritoryMap({
         });
         map.addControl(new maplibregl.NavigationControl({ showCompass: false, visualizePitch: false }), 'top-right');
         mapRef.current = map;
+        resizeObserver = new ResizeObserver(() => {
+          if (!cancelled) map.resize();
+        });
+        resizeObserver.observe(map.getContainer());
         const canvas = map.getCanvas();
         onContextLost = (event) => {
           event.preventDefault();
@@ -773,6 +778,7 @@ export default function TerritoryMap({
       addLayersRef.current = () => {};
       ac.abort();
       if (map) {
+        resizeObserver?.disconnect();
         const canvas = map.getCanvas?.();
         canvas?.removeEventListener('webglcontextlost', onContextLost);
         canvas?.removeEventListener('webglcontextrestored', onContextRestored);

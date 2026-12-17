@@ -7,7 +7,10 @@
  * Coverage:
  * - Every ZCTA that touches CO, IL, IN, IA, KS, MI, MN, MO, NE, ND, OH, OK, SD, WI
  * - Northwest Arkansas counties: Benton, Washington, Madison, Carroll,
- *   Crawford, Sebastian, Boone, Franklin
+ *   Crawford, Sebastian, Boone, Franklin. This includes the Fort Smith
+ *   ZCTAs 72901, 72903, 72904, 72908, 72916, 72921, 72923, 72932, 72934,
+ *   72935, 72936, 72937, 72938, 72940, 72941, 72944, 72945, 72946, 72947,
+ *   72948, 72952, 72955, and 72956.
  * - Texas ZCTAs whose 2020 Gazetteer interior latitude is at or south of 31
  * - Additional Census ZCTAs listed in scripts/extra-zctas.txt
  *

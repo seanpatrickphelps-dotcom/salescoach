@@ -618,7 +618,7 @@ export default function TerritoryPlanner({ username }) {
             focusNonce={focus?.nonce || 0}
             focusZcta={focus?.zcta || null}
             detailOpen={Boolean(activeRow)}
-            layoutKey={`${view}-${active ? 'open' : 'shut'}-${filtersOpen ? 'filters' : 'compact'}`}
+            layoutKey={`${view}-${colorMode}-${status}-${minScore}-${active ? 'open' : 'shut'}-${filtersOpen ? 'filters' : 'compact'}`}
             onZipClick={onZipClick}
             onBoxSelect={onBoxSelect}
             onGeometry={setGeometry}
@@ -831,7 +831,7 @@ function Legend({ mode, showColleges, showStores, geometry, dimmed }) {
   const title = mode === 'status' ? 'Status' : mode === 'score' ? 'Score' : 'Score and status';
   const dots = geometry?.circles || 0;
   return (
-    <div className={`tp-legend${open ? ' is-open' : ''}${ready ? ' is-ready' : ''}`}>
+    <div className={`tp-legend${open ? ' is-open' : ''}${ready ? ' is-ready' : ''}`} data-mode={mode}>
       <button type="button" className="tp-legend-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
         <span>{title}</span>
         <span className="tp-legend-pips" aria-hidden="true">
