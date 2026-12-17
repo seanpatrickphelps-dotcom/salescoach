@@ -22,6 +22,7 @@ create table if not exists territory_zctas (
   median_home_value numeric,
   median_income numeric,
   housing_units integer,
+  median_year_built integer,
   owner_occupied_units integer,
   owner_homes_10mi integer,
   sw_miles numeric,
@@ -33,6 +34,10 @@ create table if not exists territory_zctas (
   top100_production numeric,
   constraint territory_zctas_zcta_format check (zcta ~ '^[0-9]{5}$')
 );
+
+alter table territory_zctas add column if not exists median_year_built integer;
+comment on column territory_zctas.median_year_built is
+  'Census ACS B25035 median year structure built. 1939 means 1939 or earlier. Null when the estimate is missing.';
 
 create index if not exists territory_zctas_market_idx on territory_zctas (market);
 create index if not exists territory_zctas_state_idx on territory_zctas (state);

@@ -89,6 +89,8 @@ function propertiesOf(row) {
     state: row.state || '',
     residential: row.residential !== false,
     score: Number.isFinite(Number(row.score)) ? Number(row.score) : 0,
+    housingUnits: Number.isFinite(Number(row.housingUnits)) ? Number(row.housingUnits) : 0,
+    medianYearBuilt: Number.isFinite(Number(row.medianYearBuilt)) ? Number(row.medianYearBuilt) : null,
     status: row.status || 'unfilled',
     q: searchBlob(row),
   };
