@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { feature } from 'topojson-client';
+import { combineFilter, searchBlob } from '../../../lib/territory/mapFilter.mjs';
+import { statusLabel } from '../../../lib/territory/status.mjs';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
 const EMPTY_STYLE = {
@@ -10,6 +12,9 @@ const EMPTY_STYLE = {
   sources: {},
   layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#e6eef3' } }],
 };
+const USER_LAYERS = ['zip-fill', 'zip-line', 'zip-circle'];
+const FILLED_LAYERS = ['zip-filled-casing', 'zip-filled-mark'];
+const HIT_LAYERS = ['zip-filled-mark', 'zip-fill', 'zip-circle'];
 
 function statusColorExpression() {
   return ['match', ['get', 'status'], 'filled', '#0E9F6E', 'not_this_year', '#C5CDD6', '#004DE1'];
@@ -31,30 +36,37 @@ function fillColor(mode) {
 }
 
 function lineColor(mode) {
-  if (mode === 'combined') {
-    return ['match', ['get', 'status'], 'filled', '#047857', 'not_this_year', '#6B7280', '#1D4ED8'];
+  if (mode === 'status') {
+    return ['match', ['get', 'status'], 'filled', '#064E3B', 'not_this_year', '#374151', '#FFFFFF'];
   }
-  if (mode === 'score') return 'rgba(15, 23, 42, 0.3)';
-  return '#ffffff';
+  return ['match', ['get', 'status'], 'filled', '#047857', 'not_this_year', '#1F2937', '#1D4ED8'];
+}
+
+function filledClause() {
+  return ['==', ['get', 'status'], 'filled'];
 }
 
 function lineWidth(mode) {
+  const strong = mode === 'status'
+    ? ['interpolate', ['linear'], ['zoom'], 3, 1.4, 7, 2.2, 12, 3]
+    : ['interpolate', ['linear'], ['zoom'], 3, 1.8, 7, 2.8, 12, 3.6];
+  const base = mode === 'status'
+    ? ['interpolate', ['linear'], ['zoom'], 3, 0.4, 7, 0.8, 12, 1.2]
+    : ['interpolate', ['linear'], ['zoom'], 3, 1.15, 7, 1.7, 12, 2.3];
   return [
     'case',
-    ['boolean', ['feature-state', 'selected'], false], 2.6,
-    ['boolean', ['feature-state', 'hover'], false], 1.8,
-    mode === 'combined' ? 1.45 : 0.4,
+    ['boolean', ['feature-state', 'selected'], false], 3.4,
+    ['boolean', ['feature-state', 'hover'], false], 2.6,
+    filledClause(), strong,
+    base,
   ];
 }
 
-export function zipLayerFilter(filters) {
-  const clauses = ['all'];
-  if (filters.market) clauses.push(['==', ['get', 'market'], filters.market]);
-  if (filters.state) clauses.push(['==', ['get', 'state'], filters.state]);
-  if (filters.minScore > 0) clauses.push(['>=', ['to-number', ['get', 'score']], Number(filters.minScore)]);
-  if (filters.residentialOnly) clauses.push(['!=', ['get', 'residential'], false]);
-  if (filters.status) clauses.push(['==', ['get', 'status'], filters.status]);
-  return clauses.length > 1 ? clauses : null;
+function markerOpacity(mode) {
+  if (mode === 'status') {
+    return ['interpolate', ['linear'], ['zoom'], 3, 1, 6.8, 1, 8.4, 0];
+  }
+  return 1;
 }
 
 function propertiesOf(row) {
@@ -65,6 +77,16 @@ function propertiesOf(row) {
     residential: row.residential !== false,
     score: Number.isFinite(Number(row.score)) ? Number(row.score) : 0,
     status: row.status || 'unfilled',
+    q: searchBlob(row),
+  };
+}
+
+function pointFeature(row) {
+  return {
+    type: 'Feature',
+    id: row.zcta,
+    properties: propertiesOf(row),
+    geometry: { type: 'Point', coordinates: [row.lon, row.lat] },
   };
 }
 
@@ -87,20 +109,22 @@ function buildCollections(topology, zctas) {
   }
   const points = [];
   const pointIds = new Set();
+  const markers = [];
+  const markerIds = new Set();
   for (const row of zctas) {
-    if (seen.has(row.zcta) || row.lat == null || row.lon == null) continue;
+    if (row.lat == null || row.lon == null) continue;
+    markerIds.add(row.zcta);
+    markers.push(pointFeature(row));
+    if (seen.has(row.zcta)) continue;
     pointIds.add(row.zcta);
-    points.push({
-      type: 'Feature',
-      id: row.zcta,
-      properties: propertiesOf(row),
-      geometry: { type: 'Point', coordinates: [row.lon, row.lat] },
-    });
+    points.push(pointFeature(row));
   }
   return {
     polygons: { type: 'FeatureCollection', features: polygons },
     points: { type: 'FeatureCollection', features: points },
+    markers: { type: 'FeatureCollection', features: markers },
     pointIds,
+    markerIds,
   };
 }
 
@@ -142,18 +166,21 @@ function applyPaint(map, mode) {
   map.setPaintProperty('zip-line', 'line-color', lineColor(mode));
   map.setPaintProperty('zip-line', 'line-width', lineWidth(mode));
   map.setPaintProperty('zip-circle', 'circle-color', fillColor(mode));
-  map.setPaintProperty('zip-circle', 'circle-stroke-color', mode === 'status' ? '#ffffff' : lineColor(mode));
-  map.setPaintProperty('zip-circle', 'circle-stroke-width', [
-    'case',
-    ['boolean', ['feature-state', 'selected'], false], 2.5,
-    mode === 'combined' ? 1.6 : 1,
-  ]);
+  map.setPaintProperty('zip-circle', 'circle-stroke-color', ['match', ['get', 'status'], 'filled', '#064E3B', '#ffffff']);
+  map.setPaintProperty('zip-circle', 'circle-stroke-width', ['case', filledClause(), 2.5, 1.25]);
+  if (map.getLayer('zip-filled-mark')) {
+    map.setPaintProperty('zip-filled-mark', 'circle-opacity', markerOpacity(mode));
+  }
 }
 
 function applyFilter(map, filters) {
-  const filter = zipLayerFilter(filters);
-  for (const layer of ['zip-fill', 'zip-line', 'zip-circle']) {
+  const filter = combineFilter(filters, null);
+  const filledFilter = combineFilter(filters, filledClause());
+  for (const layer of USER_LAYERS) {
     if (map.getLayer(layer)) map.setFilter(layer, filter);
+  }
+  for (const layer of FILLED_LAYERS) {
+    if (map.getLayer(layer)) map.setFilter(layer, filledFilter);
   }
 }
 
@@ -163,17 +190,22 @@ function setFlag(map, pointIds, id, flag) {
   map.setFeatureState({ source, id }, flag);
 }
 
-function pushStatus(map, pointIds, updates) {
+function pushStatus(map, pointIds, markerIds, updates) {
   if (!updates.length) return;
   const polygonUpdates = [];
   const pointUpdates = [];
+  const markerUpdates = [];
   for (const update of updates) {
-    const diff = {
-      id: update.zcta,
-      addOrUpdateProperties: [{ key: 'status', value: update.status || 'unfilled' }],
-    };
+    const properties = [
+      { key: 'status', value: update.status || 'unfilled' },
+      { key: 'q', value: update.q || '' },
+    ];
+    const diff = { id: update.zcta, addOrUpdateProperties: properties };
     if (pointIds.has(update.zcta)) pointUpdates.push(diff);
     else polygonUpdates.push(diff);
+    if (markerIds.has(update.zcta)) {
+      markerUpdates.push({ id: update.zcta, addOrUpdateProperties: properties.map((item) => ({ ...item })) });
+    }
   }
   const write = (sourceId, diffs) => {
     const source = map.getSource(sourceId);
@@ -184,6 +216,49 @@ function pushStatus(map, pointIds, updates) {
   };
   write('zips', polygonUpdates);
   write('zip-points', pointUpdates);
+  write('zip-markers', markerUpdates);
+}
+
+function loadLabel(state) {
+  if (state.phase === 'download') {
+    return state.pct == null ? 'Loading boundaries…' : `Loading boundaries… ${state.pct}%`;
+  }
+  if (state.phase === 'draw') return 'Drawing zip boundaries…';
+  if (state.phase === 'wait') return 'Waiting for zip data…';
+  return 'Starting the map…';
+}
+
+async function readTopology(signal, onProgress) {
+  const response = await fetch('/territory/zcta.json', { signal });
+  if (!response.ok) throw new Error('Zip boundaries did not load.');
+  if (!response.body) {
+    onProgress(null);
+    return JSON.stringify(await response.json());
+  }
+  const lengthHeader = Number(response.headers.get('content-length'));
+  const length = Number.isFinite(lengthHeader) && lengthHeader > 0 ? lengthHeader : 0;
+  const reader = response.body.getReader();
+  const chunks = [];
+  let received = 0;
+  let trustworthy = length > 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.byteLength;
+    if (trustworthy && received <= length) onProgress(Math.min(88, Math.round((received / length) * 88)));
+    else {
+      trustworthy = false;
+      onProgress(null);
+    }
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 export default function TerritoryMap({
@@ -199,8 +274,10 @@ export default function TerritoryMap({
   selectMode,
   bounds,
   fitNonce,
+  fitRequest,
   focusNonce,
   focusZcta,
+  detailOpen,
   layoutKey,
   onZipClick,
   onBoxSelect,
@@ -212,9 +289,11 @@ export default function TerritoryMap({
   const mapRef = useRef(null);
   const propsRef = useRef({});
   const pointIdsRef = useRef(new Set());
+  const markerIdsRef = useRef(new Set());
   const statusShadowRef = useRef(new Map());
   const selectedShadowRef = useRef(new Set());
   const lookupRef = useRef(new Map());
+  const addLayersRef = useRef(() => {});
   const seenZctasRef = useRef(null);
   if (seenZctasRef.current !== zctas) {
     seenZctasRef.current = zctas;
@@ -222,10 +301,11 @@ export default function TerritoryMap({
   }
   const [sourcesReady, setSourcesReady] = useState(false);
   const [mapError, setMapError] = useState('');
+  const [loadState, setLoadState] = useState({ phase: 'map', pct: 4 });
 
   propsRef.current = {
     zctas, filters, colorMode, selected, colleges, stores, showColleges, showStores,
-    selectMode, bounds, focusZcta, onZipClick, onBoxSelect, onGeometry,
+    selectMode, bounds, focusZcta, detailOpen, onZipClick, onBoxSelect, onGeometry,
   };
 
   useEffect(() => {
@@ -234,18 +314,137 @@ export default function TerritoryMap({
     let map;
     let cancelled = false;
     let hovered = null;
+    let topologyText = '';
+    let styleReady = false;
     const finePointer = window.matchMedia('(pointer: fine)').matches;
     const ac = new AbortController();
 
+    const tryAddLayers = () => {
+      if (cancelled || !map || !topologyText || !styleReady) return;
+      if (map.getSource('zips')) return;
+      if (!propsRef.current.zctas?.length) {
+        setLoadState({ phase: 'wait', pct: 90 });
+        return;
+      }
+      let built;
+      try {
+        const topology = JSON.parse(topologyText);
+        built = buildCollections(topology, propsRef.current.zctas);
+      } catch (err) {
+        if (!cancelled) setMapError(err instanceof Error ? err.message : 'The map could not start.');
+        return;
+      }
+      pointIdsRef.current = built.pointIds;
+      markerIdsRef.current = built.markerIds;
+      statusShadowRef.current = new Map(
+        propsRef.current.zctas.map((row) => [row.zcta, {
+          status: row.status || 'unfilled',
+          q: searchBlob(row),
+        }])
+      );
+      const mode = propsRef.current.colorMode;
+      map.addSource('zips', { type: 'geojson', data: built.polygons });
+      map.addSource('zip-points', { type: 'geojson', data: built.points });
+      map.addSource('zip-markers', { type: 'geojson', data: built.markers });
+      const pins = pinCollections(propsRef.current.colleges, propsRef.current.stores);
+      map.addSource('colleges', { type: 'geojson', data: pins.colleges });
+      map.addSource('stores', { type: 'geojson', data: pins.stores });
+      map.addLayer({
+        id: 'zip-fill',
+        type: 'fill',
+        source: 'zips',
+        paint: { 'fill-color': fillColor(mode), 'fill-opacity': 0.86 },
+      });
+      map.addLayer({
+        id: 'zip-filled-casing',
+        type: 'line',
+        source: 'zips',
+        filter: combineFilter(propsRef.current.filters, filledClause()),
+        paint: {
+          'line-color': '#ffffff',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0.8, 5, 2.4, 8, 4.4, 12, 6],
+          'line-opacity': 0.95,
+          'line-join': 'round',
+          'line-cap': 'round',
+        },
+      });
+      map.addLayer({
+        id: 'zip-line',
+        type: 'line',
+        source: 'zips',
+        paint: {
+          'line-color': lineColor(mode),
+          'line-width': lineWidth(mode),
+          'line-join': 'round',
+          'line-cap': 'round',
+        },
+      });
+      map.addLayer({
+        id: 'zip-circle',
+        type: 'circle',
+        source: 'zip-points',
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 4.5, 8, 7, 12, 9],
+          'circle-color': fillColor(mode),
+          'circle-opacity': 0.95,
+          'circle-stroke-width': ['case', filledClause(), 2.5, 1.25],
+          'circle-stroke-color': ['match', ['get', 'status'], 'filled', '#064E3B', '#ffffff'],
+        },
+      });
+      map.addLayer({
+        id: 'zip-filled-mark',
+        type: 'circle',
+        source: 'zip-markers',
+        filter: combineFilter(propsRef.current.filters, filledClause()),
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 3.6, 6, 5.2, 9, 6.5, 13, 8],
+          'circle-color': '#0E9F6E',
+          'circle-opacity': markerOpacity(mode),
+          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 3, 1.7, 8, 2.3],
+          'circle-stroke-color': '#ffffff',
+        },
+      });
+      map.addLayer({
+        id: 'stores',
+        type: 'circle',
+        source: 'stores',
+        layout: { visibility: propsRef.current.showStores ? 'visible' : 'none' },
+        paint: {
+          'circle-radius': 5,
+          'circle-color': '#0F766E',
+          'circle-stroke-width': 1.5,
+          'circle-stroke-color': '#ffffff',
+        },
+      });
+      map.addLayer({
+        id: 'colleges',
+        type: 'circle',
+        source: 'colleges',
+        layout: { visibility: propsRef.current.showColleges ? 'visible' : 'none' },
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['get', 'enrollment'], 0, 5, 15000, 8, 40000, 14, 70000, 20],
+          'circle-color': '#6D28D9',
+          'circle-opacity': 0.88,
+          'circle-stroke-width': 1.5,
+          'circle-stroke-color': '#ffffff',
+        },
+      });
+      applyFilter(map, propsRef.current.filters);
+      for (const id of propsRef.current.selected) setFlag(map, built.pointIds, id, { selected: true });
+      selectedShadowRef.current = new Set(propsRef.current.selected);
+      propsRef.current.onGeometry?.({
+        polygons: built.polygons.features.length,
+        circles: built.points.features.length,
+      });
+      setSourcesReady(true);
+      setLoadState({ phase: 'ready', pct: 100 });
+    };
+    addLayersRef.current = tryAddLayers;
+
     (async () => {
       try {
-        const [mod, topologyResponse] = await Promise.all([
-          import('maplibre-gl'),
-          fetch('/territory/zcta.json', { signal: ac.signal }),
-        ]);
-        if (cancelled) return;
-        if (!topologyResponse.ok) throw new Error('Zip boundaries did not load.');
-        const topology = await topologyResponse.json();
+        setLoadState({ phase: 'map', pct: 8 });
+        const mod = await import('maplibre-gl');
         if (cancelled) return;
         const maplibregl = mod.default;
         maplibregl.setWorkerUrl('/territory/maplibre-gl-csp-worker.js');
@@ -282,87 +481,18 @@ export default function TerritoryMap({
             map.setStyle(EMPTY_STYLE);
           }
         });
-
-        const addLayers = () => {
-          if (cancelled || map.getSource('zips')) return;
-          const built = buildCollections(topology, propsRef.current.zctas);
-          pointIdsRef.current = built.pointIds;
-          statusShadowRef.current = new Map(
-            propsRef.current.zctas.map((row) => [row.zcta, row.status || 'unfilled'])
-          );
-          map.addSource('zips', { type: 'geojson', data: built.polygons });
-          map.addSource('zip-points', { type: 'geojson', data: built.points });
-          const pins = pinCollections(propsRef.current.colleges, propsRef.current.stores);
-          map.addSource('colleges', { type: 'geojson', data: pins.colleges });
-          map.addSource('stores', { type: 'geojson', data: pins.stores });
-          map.addLayer({
-            id: 'zip-fill',
-            type: 'fill',
-            source: 'zips',
-            paint: { 'fill-color': fillColor(propsRef.current.colorMode), 'fill-opacity': 0.86 },
-          });
-          map.addLayer({
-            id: 'zip-line',
-            type: 'line',
-            source: 'zips',
-            paint: {
-              'line-color': lineColor(propsRef.current.colorMode),
-              'line-width': lineWidth(propsRef.current.colorMode),
-            },
-          });
-          map.addLayer({
-            id: 'zip-circle',
-            type: 'circle',
-            source: 'zip-points',
-            paint: {
-              'circle-radius': 6,
-              'circle-color': fillColor(propsRef.current.colorMode),
-              'circle-opacity': 0.92,
-              'circle-stroke-width': 1,
-              'circle-stroke-color': '#ffffff',
-            },
-          });
-          map.addLayer({
-            id: 'stores',
-            type: 'circle',
-            source: 'stores',
-            layout: { visibility: propsRef.current.showStores ? 'visible' : 'none' },
-            paint: {
-              'circle-radius': 5,
-              'circle-color': '#0F766E',
-              'circle-stroke-width': 1.5,
-              'circle-stroke-color': '#ffffff',
-            },
-          });
-          map.addLayer({
-            id: 'colleges',
-            type: 'circle',
-            source: 'colleges',
-            layout: { visibility: propsRef.current.showColleges ? 'visible' : 'none' },
-            paint: {
-              'circle-radius': ['interpolate', ['linear'], ['get', 'enrollment'], 0, 5, 15000, 8, 40000, 14, 70000, 20],
-              'circle-color': '#6D28D9',
-              'circle-opacity': 0.88,
-              'circle-stroke-width': 1.5,
-              'circle-stroke-color': '#ffffff',
-            },
-          });
-          applyFilter(map, propsRef.current.filters);
-          for (const id of propsRef.current.selected) setFlag(map, built.pointIds, id, { selected: true });
-          selectedShadowRef.current = new Set(propsRef.current.selected);
-          propsRef.current.onGeometry?.({
-            polygons: built.polygons.features.length,
-            circles: built.points.features.length,
-          });
-          setSourcesReady(true);
-        };
-        map.on('style.load', addLayers);
+        map.on('style.load', () => {
+          styleReady = true;
+          tryAddLayers();
+        });
 
         let start = null;
         let moved = false;
         let suppressClick = false;
         let popup = null;
         const box = boxRef.current;
+
+        const zipLayers = () => HIT_LAYERS.filter((id) => map.getLayer(id));
 
         map.on('mousedown', (event) => {
           if (!propsRef.current.selectMode) return;
@@ -396,7 +526,8 @@ export default function TerritoryMap({
             [Math.min(from.x, event.point.x), Math.min(from.y, event.point.y)],
             [Math.max(from.x, event.point.x), Math.max(from.y, event.point.y)],
           ];
-          const hits = map.queryRenderedFeatures(bbox, { layers: ['zip-fill', 'zip-circle'] });
+          const layers = zipLayers();
+          const hits = layers.length ? map.queryRenderedFeatures(bbox, { layers }) : [];
           const ids = [...new Set(hits.map((hit) => hit.properties?.zcta).filter(Boolean))];
           propsRef.current.onBoxSelect(ids, {
             additive: propsRef.current.selectMode || event.originalEvent.shiftKey,
@@ -426,8 +557,8 @@ export default function TerritoryMap({
               return;
             }
           }
-          const zipLayers = ['zip-fill', 'zip-circle'].filter((id) => map.getLayer(id));
-          const hits = zipLayers.length ? map.queryRenderedFeatures(event.point, { layers: zipLayers }) : [];
+          const layers = zipLayers();
+          const hits = layers.length ? map.queryRenderedFeatures(event.point, { layers }) : [];
           if (!hits.length) {
             if (!propsRef.current.selectMode) propsRef.current.onZipClick(null, { additive: false });
             return;
@@ -439,8 +570,9 @@ export default function TerritoryMap({
 
         if (finePointer) {
           map.on('mousemove', (event) => {
-            const zipLayers = ['zip-fill', 'zip-circle'].filter((id) => map.getLayer(id));
-            const hits = zipLayers.length ? map.queryRenderedFeatures(event.point, { layers: zipLayers }) : [];
+            if (start) return;
+            const layers = zipLayers();
+            const hits = layers.length ? map.queryRenderedFeatures(event.point, { layers }) : [];
             map.getCanvas().style.cursor = hits.length ? 'pointer' : '';
             const next = hits[0]?.properties?.zcta || null;
             if (hovered && hovered !== next) setFlag(map, pointIdsRef.current, hovered, { hover: false });
@@ -457,11 +589,13 @@ export default function TerritoryMap({
             tip.style.transform = `translate(${event.point.x + 14}px, ${event.point.y + 14}px)`;
             tip.replaceChildren();
             const title = document.createElement('strong');
-            title.textContent = row?.placeName || `Zip ${next}`;
+            title.textContent = row?.placeName || 'Zip';
             const meta = document.createElement('div');
             const score = row?.score == null ? '—' : Math.round(Number(row.score));
-            meta.textContent = `${row?.market || 'No market'} · ${score}`;
-            tip.append(title, meta);
+            meta.textContent = `${next} · ${statusLabel(row?.status)} · Score ${score}`;
+            const where = document.createElement('div');
+            where.textContent = `Market ${row?.market || 'Unassigned'} · State ${row?.state || '—'}`;
+            tip.append(title, meta, where);
           });
           map.on('mouseout', () => {
             if (hovered) setFlag(map, pointIdsRef.current, hovered, { hover: false });
@@ -469,18 +603,34 @@ export default function TerritoryMap({
             if (tipRef.current) tipRef.current.hidden = true;
           });
         }
+
+        setLoadState({ phase: 'download', pct: 12 });
+        topologyText = await readTopology(ac.signal, (pct) => {
+          if (!cancelled) setLoadState({ phase: 'download', pct });
+        });
+        if (cancelled) return;
+        setLoadState({ phase: 'draw', pct: 93 });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        if (cancelled) return;
+        tryAddLayers();
       } catch (err) {
-        if (!cancelled) setMapError(err instanceof Error ? err.message : 'The map could not start.');
+        if (cancelled || err?.name === 'AbortError') return;
+        setMapError(err instanceof Error ? err.message : 'The map could not start.');
       }
     })();
 
     return () => {
       cancelled = true;
+      addLayersRef.current = () => {};
       ac.abort();
       map?.remove();
       mapRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    addLayersRef.current();
+  }, [zctas]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -507,12 +657,14 @@ export default function TerritoryMap({
     const updates = [];
     for (const row of zctas) {
       const status = row.status || 'unfilled';
-      if (statusShadowRef.current.get(row.zcta) !== status) {
-        updates.push({ zcta: row.zcta, status });
-        statusShadowRef.current.set(row.zcta, status);
+      const q = searchBlob(row);
+      const prev = statusShadowRef.current.get(row.zcta);
+      if (!prev || prev.status !== status || prev.q !== q) {
+        updates.push({ zcta: row.zcta, status, q });
+        statusShadowRef.current.set(row.zcta, { status, q });
       }
     }
-    pushStatus(map, pointIdsRef.current, updates);
+    pushStatus(map, pointIdsRef.current, markerIdsRef.current, updates);
   }, [statusVersion, sourcesReady, zctas]);
 
   useEffect(() => {
@@ -545,11 +697,35 @@ export default function TerritoryMap({
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !sourcesReady || !bounds) return;
+    if (!map || !sourcesReady) return;
     const nextBounds = propsRef.current.bounds;
     if (!nextBounds) return;
-    map.fitBounds(nextBounds, { padding: 36, maxZoom: 9, duration: fitNonce ? 400 : 0 });
-  }, [fitNonce, sourcesReady]);
+    const narrow = window.innerWidth < 960;
+    const detail = propsRef.current.detailOpen && !narrow;
+    const padding = {
+      top: narrow ? 108 : 56,
+      right: detail ? 390 : (narrow ? 20 : 48),
+      bottom: narrow ? 64 : 48,
+      left: narrow ? 16 : 24,
+    };
+    const duration = (fitNonce || fitRequest) ? 450 : 0;
+    let cancelled = false;
+    let tries = 0;
+    const attempt = () => {
+      if (cancelled || !mapRef.current) return;
+      map.resize();
+      const sized = map.getContainer().clientWidth > 0 && map.getContainer().clientHeight > 0;
+      if (!sized && tries < 8) {
+        tries += 1;
+        requestAnimationFrame(attempt);
+        return;
+      }
+      if (!sized) return;
+      map.fitBounds(nextBounds, { padding, maxZoom: 11, duration });
+    };
+    requestAnimationFrame(attempt);
+    return () => { cancelled = true; };
+  }, [fitNonce, fitRequest, sourcesReady]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -570,13 +746,21 @@ export default function TerritoryMap({
     return () => cancelAnimationFrame(id);
   }, [layoutKey, sourcesReady]);
 
+  const showProgress = !sourcesReady && !mapError;
   return (
     <div className="tp-map-slot">
       <div className="tp-map" ref={containerRef} role="application" aria-label="Territory map">
         <div ref={boxRef} className="tp-box" />
         <div ref={tipRef} className="tp-tip" hidden />
         {mapError ? <div className="tp-map-error" role="alert">{mapError}</div> : null}
-        {!sourcesReady && !mapError ? <div className="tp-map-loading">Drawing zip boundaries…</div> : null}
+        {showProgress ? (
+          <div className="tp-map-loading" role="status">
+            <div>{loadLabel(loadState)}</div>
+            <div className={`tp-progress${loadState.pct == null ? ' is-indeterminate' : ''}`} aria-hidden="true">
+              <span style={loadState.pct == null ? undefined : { width: `${loadState.pct}%` }} />
+            </div>
+          </div>
+        ) : null}
       </div>
     </div>
   );

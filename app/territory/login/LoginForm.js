@@ -64,7 +64,7 @@ export default function LoginForm({ nextPath, errorMessage }) {
             textTransform: 'uppercase',
             letterSpacing: '2px',
           }}>
-            Username or email
+            Username
           </label>
           <input
             id="territory-username"

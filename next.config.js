@@ -12,6 +12,15 @@ const nextConfig = {
           },
         ],
       },
+      {
+        source: '/territory/maplibre-gl-csp-worker.js',
+        headers: [
+          {
+            key: 'Cache-Control',
+            value: 'public, max-age=86400, stale-while-revalidate=604800',
+          },
+        ],
+      },
     ];
   },
 };
