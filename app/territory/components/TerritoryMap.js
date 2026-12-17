@@ -55,19 +55,22 @@ function filledClause() {
 }
 
 function lineWidth(mode) {
-  // Keep the overview stroke thinner than a small zip, or round joins paint a dot.
-  const strong = mode === 'status'
-    ? ['interpolate', ['linear'], ['zoom'], 3, 0.35, 5, 1.2, 7, 2.2, 12, 3]
-    : ['interpolate', ['linear'], ['zoom'], 3, 0.45, 5, 1.4, 7, 2.8, 12, 3.6];
-  const base = mode === 'status'
-    ? ['interpolate', ['linear'], ['zoom'], 3, 0.15, 5, 0.45, 7, 0.8, 12, 1.2]
-    : ['interpolate', ['linear'], ['zoom'], 3, 0.25, 5, 0.9, 7, 1.7, 12, 2.3];
-  return [
+  // One zoom interpolate only. MapLibre rejects a case that contains two.
+  const strong = mode === 'status' ? [0.35, 1.2, 2.2, 3] : [0.45, 1.4, 2.8, 3.6];
+  const base = mode === 'status' ? [0.15, 0.45, 0.8, 1.2] : [0.25, 0.9, 1.7, 2.3];
+  const at = (filled, plain) => [
     'case',
     ['boolean', ['feature-state', 'selected'], false], 3.4,
     ['boolean', ['feature-state', 'hover'], false], 2.6,
-    filledClause(), strong,
-    base,
+    filledClause(), filled,
+    plain,
+  ];
+  return [
+    'interpolate', ['linear'], ['zoom'],
+    3, at(strong[0], base[0]),
+    5, at(strong[1], base[1]),
+    7, at(strong[2], base[2]),
+    12, at(strong[3], base[3]),
   ];
 }
 
@@ -157,7 +160,25 @@ function pinCollections(colleges, stores) {
   };
 }
 
+function firstLabelLayerId(map) {
+  const layers = map.getStyle()?.layers || [];
+  return layers.find((layer) => layer.type === 'symbol')?.id;
+}
+
+const PLACE_LABELS = ['label_city', 'label_city_capital', 'label_town', 'label_village', 'label_state', 'label_other'];
+
+function reinforceLabelHalos(map) {
+  for (const id of PLACE_LABELS) {
+    if (!map.getLayer(id)) continue;
+    map.setPaintProperty(id, 'text-halo-color', '#ffffff');
+    map.setPaintProperty(id, 'text-halo-width', 1.75);
+    map.setPaintProperty(id, 'text-halo-blur', 0.5);
+  }
+}
+
 function applyPaint(map, mode) {
+  // Mode switches only repaint. They must not add layers, or a new fill
+  // would land above the state lines and city labels.
   if (!map.getLayer('zip-fill') && !map.getLayer('zip-fill-overview')) return;
   for (const suffix of ['-overview', '']) {
     const fill = `zip-fill${suffix}`;
@@ -224,7 +245,10 @@ function pushStatus(map, pointIds, updates) {
 function addPolygonLayers(map, source, overview, part, mode, filters, beforeId) {
   const zoom = overview ? { maxzoom: OVERVIEW_MAX_ZOOM } : { minzoom: DETAIL_MIN_ZOOM };
   const id = (name) => (overview ? `${name}-overview` : name);
-  const place = (layer) => map.addLayer(layer, beforeId);
+  const place = (layer) => {
+    if (beforeId && map.getLayer(beforeId)) map.addLayer(layer, beforeId);
+    else map.addLayer(layer);
+  };
   if (part === 'context') {
     const context = contextFilter(filters);
     place({
@@ -262,12 +286,11 @@ function addPolygonLayers(map, source, overview, part, mode, filters, beforeId) 
     source,
     ...zoom,
     filter: combineFilter(filters, filledClause()),
+    layout: { 'line-join': 'miter', 'line-cap': 'butt' },
     paint: {
       'line-color': '#ffffff',
       'line-width': ['interpolate', ['linear'], ['zoom'], 3, 0, 5, 2.4, 8, 4.4, 12, 6],
       'line-opacity': 0.95,
-      'line-join': 'miter',
-      'line-cap': 'butt',
     },
   });
   place({
@@ -275,11 +298,10 @@ function addPolygonLayers(map, source, overview, part, mode, filters, beforeId) 
     type: 'line',
     source,
     ...zoom,
+    layout: { 'line-join': 'miter', 'line-cap': 'butt' },
     paint: {
       'line-color': lineColor(mode),
       'line-width': lineWidth(mode),
-      'line-join': 'miter',
-      'line-cap': 'butt',
     },
   });
 }
@@ -419,9 +441,9 @@ export default function TerritoryMap({
       const pins = pinCollections(propsRef.current.colleges, propsRef.current.stores);
       map.addSource('colleges', { type: 'geojson', data: pins.colleges });
       map.addSource('stores', { type: 'geojson', data: pins.stores });
-      addPolygonLayers(map, 'zips-overview', true, 'context', mode, filters);
+      const labels = firstLabelLayerId(map);
       if (map.getSource('states')) {
-        map.addLayer({
+        const outline = {
           id: 'state-outline',
           type: 'line',
           source: 'states',
@@ -430,9 +452,13 @@ export default function TerritoryMap({
             'line-width': ['interpolate', ['linear'], ['zoom'], 3, 1.25, 6, 1.8, 10, 2.4],
             'line-opacity': 0.9,
           },
-        });
+        };
+        if (labels) map.addLayer(outline, labels);
+        else map.addLayer(outline);
       }
-      addPolygonLayers(map, 'zips-overview', true, 'fill', mode, filters);
+      const underOutline = map.getLayer('state-outline') ? 'state-outline' : labels;
+      addPolygonLayers(map, 'zips-overview', true, 'context', mode, filters, underOutline);
+      addPolygonLayers(map, 'zips-overview', true, 'fill', mode, filters, underOutline);
       let detailAdded = false;
       const ensureDetail = () => {
         if (detailAdded || cancelled || map.getSource('zips')) return;
@@ -448,8 +474,9 @@ export default function TerritoryMap({
           };
         });
         map.addSource('zips', { type: 'geojson', data: { type: 'FeatureCollection', features } });
-        addPolygonLayers(map, 'zips', false, 'context', currentMode, currentFilters, 'zip-circle-context');
-        addPolygonLayers(map, 'zips', false, 'fill', currentMode, currentFilters, 'zip-circle-context');
+        const underOutline = map.getLayer('state-outline') ? 'state-outline' : firstLabelLayerId(map);
+        addPolygonLayers(map, 'zips', false, 'context', currentMode, currentFilters, underOutline);
+        addPolygonLayers(map, 'zips', false, 'fill', currentMode, currentFilters, underOutline);
         applyFilter(map, currentFilters);
         for (const id of propsRef.current.selected) setFlag(map, built.pointIds, id, { selected: true });
       };
@@ -457,7 +484,12 @@ export default function TerritoryMap({
         if (map.getZoom() >= 5) ensureDetail();
       });
       const context = contextFilter(filters);
-      map.addLayer({
+      const underLabels = firstLabelLayerId(map);
+      const addMarker = (layer) => {
+        if (underLabels && map.getLayer(underLabels)) map.addLayer(layer, underLabels);
+        else map.addLayer(layer);
+      };
+      addMarker({
         id: 'zip-circle-context',
         type: 'circle',
         source: 'zip-points',
@@ -470,7 +502,7 @@ export default function TerritoryMap({
           'circle-stroke-color': '#94A3B8',
         },
       });
-      map.addLayer({
+      addMarker({
         id: 'zip-circle',
         type: 'circle',
         source: 'zip-points',
@@ -482,7 +514,7 @@ export default function TerritoryMap({
           'circle-stroke-color': ['match', ['get', 'status'], 'filled', '#064E3B', '#ffffff'],
         },
       });
-      map.addLayer({
+      addMarker({
         id: 'stores',
         type: 'circle',
         source: 'stores',
@@ -494,7 +526,7 @@ export default function TerritoryMap({
           'circle-stroke-color': '#ffffff',
         },
       });
-      map.addLayer({
+      addMarker({
         id: 'colleges',
         type: 'circle',
         source: 'colleges',
@@ -507,6 +539,7 @@ export default function TerritoryMap({
           'circle-stroke-color': '#ffffff',
         },
       });
+      reinforceLabelHalos(map);
       applyFilter(map, propsRef.current.filters);
       for (const id of propsRef.current.selected) setFlag(map, built.pointIds, id, { selected: true });
       selectedShadowRef.current = new Set(propsRef.current.selected);
@@ -561,7 +594,8 @@ export default function TerritoryMap({
         map.on('load', () => clearTimeout(giveUpOnStyle));
         map.on('error', (event) => {
           const message = event?.error?.message || '';
-          if (!styleFailed && /style/i.test(message) && !map.isStyleLoaded()) {
+          const styleFailedToLoad = /failed to load|could not be loaded|ajaxerror/i.test(message);
+          if (!styleFailed && styleFailedToLoad && !map.isStyleLoaded()) {
             styleFailed = true;
             clearTimeout(giveUpOnStyle);
             map.setStyle(EMPTY_STYLE);
