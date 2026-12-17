@@ -445,6 +445,26 @@
   display: none;
 }
 
+.tp-clear {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  min-height: 44px;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: #111827;
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 750;
+  cursor: pointer;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+  white-space: nowrap;
+}
+
 .tp-legend {
   left: 10px;
   bottom: 28px;
@@ -1125,6 +1145,10 @@ textarea:focus-visible {
 
   .tp[data-bulk="true"] .tp-list-scroll {
     padding-bottom: 92px;
+  }
+
+  .tp-legend {
+    bottom: 68px;
   }
 
   .tp-modebar {

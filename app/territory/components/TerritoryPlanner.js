@@ -358,6 +358,15 @@ export default function TerritoryPlanner({ username }) {
     if (window.innerWidth < 960) setView('list');
   }
 
+  function clearFilters() {
+    setMarket('');
+    setStateFilter('');
+    setStatus('');
+    setMinScore(0);
+    setQuery('');
+    setResidentialOnly(true);
+  }
+
   function onBoxSelect(ids, { additive }) {
     setSelected((prev) => {
       if (!additive) return new Set(ids);
@@ -635,7 +644,12 @@ export default function TerritoryPlanner({ username }) {
             </button>
             <button type="button" className="tp-btn" onClick={() => setFitNonce((value) => value + 1)}>Fit</button>
           </div>
-          <Legend mode={colorMode} showColleges={showColleges} showStores={showStores} geometry={geometry} />
+          {activeFilterCount > 0 ? (
+            <button type="button" className="tp-clear" onClick={clearFilters}>
+              Clear filters
+            </button>
+          ) : null}
+          <Legend mode={colorMode} showColleges={showColleges} showStores={showStores} geometry={geometry} dimmed={activeFilterCount > 0} />
           {activeRow ? (
             <ZipDetail
               row={activeRow}
@@ -807,7 +821,7 @@ function ZipList({ rows, loading, emptyTitle, emptyHint, selected, active, sortK
   );
 }
 
-function Legend({ mode, showColleges, showStores, geometry }) {
+function Legend({ mode, showColleges, showStores, geometry, dimmed }) {
   const [open, setOpen] = useState(true);
   const [ready, setReady] = useState(false);
   const [dotInfo, setDotInfo] = useState(false);
@@ -853,6 +867,9 @@ function Legend({ mode, showColleges, showStores, geometry }) {
           ) : null}
           {showColleges ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#6D28D9' }} />College, sized by enrollment</div> : null}
           {showStores ? <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#0F766E' }} />Sherwin-Williams</div> : null}
+          {dimmed ? (
+            <div className="tp-swatch"><span className="tp-dot" style={{ '--c': '#C5CDD6' }} />Filtered out</div>
+          ) : null}
           {dots > 0 ? (
             <>
               <button type="button" className="tp-info" aria-expanded={dotInfo} onClick={() => setDotInfo((value) => !value)}>

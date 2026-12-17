@@ -5,3 +5,4 @@ node_modules
 !.env.example
 data/census/
 public/territory/maplibre-gl-csp-worker.js
+public/boundaries/
