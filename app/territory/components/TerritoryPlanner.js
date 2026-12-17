@@ -3,7 +3,14 @@
 import dynamic from 'next/dynamic';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toCsv } from '../../../lib/territory/csv.mjs';
-import { searchBlob } from '../../../lib/territory/mapFilter.mjs';
+import {
+  formatMedianYearBuilt,
+  searchBlob,
+  yearBuiltActive,
+  yearBuiltLabel,
+  YEAR_BUILT_MAX,
+  YEAR_BUILT_MIN,
+} from '../../../lib/territory/mapFilter.mjs';
 import { unpackZctas } from '../../../lib/territory/rows.mjs';
 import { scoreBreakdown } from '../../../lib/territory/score.mjs';
 import { STATUS_COLOR, STATUS_LABEL, STATUS_OUTLINE } from '../../../lib/territory/status.mjs';
@@ -100,6 +107,11 @@ function matchesFilters(row, filters) {
   if (filters.state && row.state !== filters.state) return false;
   if (filters.status && (row.status || 'unfilled') !== filters.status) return false;
   if (filters.minScore > 0 && !(Number(row.score) >= filters.minScore)) return false;
+  if (filters.minHomes > 0 && !(Number(row.housingUnits) >= filters.minHomes)) return false;
+  if (yearBuiltActive(filters.yearMin, filters.yearMax)) {
+    const year = Number(row.medianYearBuilt);
+    if (!Number.isFinite(year) || year < filters.yearMin || year > filters.yearMax) return false;
+  }
   if (filters.residentialOnly && row.residential === false) return false;
   if (!filters.query) return true;
   return searchBlob(row).includes(filters.query);
@@ -165,6 +177,9 @@ export default function TerritoryPlanner({ username }) {
   const [stateFilter, setStateFilter] = useState('');
   const [status, setStatus] = useState('');
   const [minScore, setMinScore] = useState(0);
+  const [minHomes, setMinHomes] = useState(0);
+  const [yearMin, setYearMin] = useState(YEAR_BUILT_MIN);
+  const [yearMax, setYearMax] = useState(YEAR_BUILT_MAX);
   const [residentialOnly, setResidentialOnly] = useState(true);
   const [query, setQuery] = useState('');
   const [sortKey, setSortKey] = useState('score');
@@ -228,15 +243,24 @@ export default function TerritoryPlanner({ username }) {
     state: stateFilter,
     status,
     minScore,
+    minHomes,
+    yearMin,
+    yearMax,
     residentialOnly,
     query: queryText,
-  }), [market, stateFilter, status, minScore, residentialOnly, queryText]);
+  }), [market, stateFilter, status, minScore, minHomes, yearMin, yearMax, residentialOnly, queryText]);
   const summaryBase = useMemo(
-    () => zctas.filter((row) => (
-      (!residentialOnly || row.residential !== false)
-      && (minScore <= 0 || Number(row.score) >= minScore)
-    )),
-    [zctas, residentialOnly, minScore]
+    () => zctas.filter((row) => {
+      if (residentialOnly && row.residential === false) return false;
+      if (minScore > 0 && !(Number(row.score) >= minScore)) return false;
+      if (minHomes > 0 && !(Number(row.housingUnits) >= minHomes)) return false;
+      if (yearBuiltActive(yearMin, yearMax)) {
+        const year = Number(row.medianYearBuilt);
+        if (!Number.isFinite(year) || year < yearMin || year > yearMax) return false;
+      }
+      return true;
+    }),
+    [zctas, residentialOnly, minScore, minHomes, yearMin, yearMax]
   );
   const summary = useMemo(() => summarize(summaryBase), [summaryBase]);
   const filtered = useMemo(() => {
@@ -263,7 +287,7 @@ export default function TerritoryPlanner({ username }) {
     const left = chip.offsetLeft - (root.clientWidth - chip.offsetWidth) / 2;
     root.scrollLeft = Math.max(0, left);
   }, [market, summary.markets.length]);
-  const activeFilterCount = [market, stateFilter, status, minScore > 0, residentialOnly === false, queryText].filter(Boolean).length;
+  const activeFilterCount = [market, stateFilter, status, minScore > 0, minHomes > 0, yearBuiltActive(yearMin, yearMax), residentialOnly === false, queryText].filter(Boolean).length;
   const states = useMemo(
     () => [...new Set(zctas.map((row) => row.state).filter(Boolean))].sort(),
     [zctas]
@@ -362,6 +386,9 @@ export default function TerritoryPlanner({ username }) {
     setStateFilter('');
     setStatus('');
     setMinScore(0);
+    setMinHomes(0);
+    setYearMin(YEAR_BUILT_MIN);
+    setYearMax(YEAR_BUILT_MAX);
     setQuery('');
     setResidentialOnly(true);
   }
@@ -519,6 +546,69 @@ export default function TerritoryPlanner({ username }) {
           <label htmlFor="tp-score">Minimum score {minScore}</label>
           <input id="tp-score" type="range" min="0" max="100" value={minScore} onChange={(event) => setMinScore(Number(event.target.value))} />
         </div>
+        <div className="tp-field tp-homes-field">
+          <label htmlFor="tp-homes">Minimum homes {minHomes ? `${minHomes.toLocaleString('en-US')}+` : '0'}</label>
+          <input
+            id="tp-homes"
+            type="range"
+            min="0"
+            max="20000"
+            step="500"
+            value={minHomes}
+            aria-valuetext={minHomes ? `${minHomes.toLocaleString('en-US')} or more homes` : 'No minimum homes'}
+            onChange={(event) => setMinHomes(Number(event.target.value))}
+          />
+        </div>
+        <div className="tp-field tp-year-field">
+          <label id="tp-year-label" htmlFor="tp-year-min">{yearBuiltLabel(yearMin, yearMax)}</label>
+          <div className="tp-year-range">
+            <div className="tp-year-track" aria-hidden="true">
+              <span style={{
+                left: `${((yearMin - YEAR_BUILT_MIN) / (YEAR_BUILT_MAX - YEAR_BUILT_MIN)) * 100}%`,
+                width: `${((yearMax - yearMin) / (YEAR_BUILT_MAX - YEAR_BUILT_MIN)) * 100}%`,
+              }}
+              />
+            </div>
+            <input
+              id="tp-year-min"
+              className="tp-year-min"
+              type="range"
+              min={YEAR_BUILT_MIN}
+              max={YEAR_BUILT_MAX}
+              step="1"
+              value={yearMin}
+              aria-label={`Earliest year built ${yearMin === YEAR_BUILT_MIN ? '1939 or earlier' : yearMin}`}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                if (next > yearMax) {
+                  setYearMin(yearMax);
+                  setYearMax(next);
+                } else {
+                  setYearMin(next);
+                }
+              }}
+            />
+            <input
+              id="tp-year-max"
+              className="tp-year-max"
+              type="range"
+              min={YEAR_BUILT_MIN}
+              max={YEAR_BUILT_MAX}
+              step="1"
+              value={yearMax}
+              aria-label={`Latest year built ${yearMax}`}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                if (next < yearMin) {
+                  setYearMax(yearMin);
+                  setYearMin(next);
+                } else {
+                  setYearMax(next);
+                }
+              }}
+            />
+          </div>
+        </div>
         <label className="tp-check">
           <input type="checkbox" checked={residentialOnly} onChange={(event) => setResidentialOnly(event.target.checked)} />
           Residential only
@@ -618,7 +708,7 @@ export default function TerritoryPlanner({ username }) {
             focusNonce={focus?.nonce || 0}
             focusZcta={focus?.zcta || null}
             detailOpen={Boolean(activeRow)}
-            layoutKey={`${view}-${colorMode}-${status}-${minScore}-${active ? 'open' : 'shut'}-${filtersOpen ? 'filters' : 'compact'}`}
+            layoutKey={`${view}-${colorMode}-${status}-${minScore}-${minHomes}-${yearMin}-${yearMax}-${active ? 'open' : 'shut'}-${filtersOpen ? 'filters' : 'compact'}`}
             onZipClick={onZipClick}
             onBoxSelect={onBoxSelect}
             onGeometry={setGeometry}
@@ -983,6 +1073,7 @@ function ZipDetail({ row, busy, onClose, onSave }) {
         <div><dt>Median home value</dt><dd>{formatMoney(row.medianHomeValue)}</dd></div>
         <div><dt>Median income</dt><dd>{formatMoney(row.medianIncome)}</dd></div>
         <div><dt>Housing units</dt><dd>{formatNumber(row.housingUnits)}</dd></div>
+        <div><dt>Median year built</dt><dd>{formatMedianYearBuilt(row.medianYearBuilt)}</dd></div>
         <div><dt>Owner-occupied</dt><dd>{formatNumber(row.ownerOccupiedUnits)}</dd></div>
         <div><dt>Owner homes within 10 mi</dt><dd>{formatNumber(row.ownerHomes10mi)}</dd></div>
         <div><dt>Nearest Sherwin-Williams</dt><dd>{formatMiles(row.swMiles)}</dd></div>
