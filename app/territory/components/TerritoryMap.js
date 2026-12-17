@@ -411,25 +411,36 @@ export default function TerritoryMap({
     let onContextRestored = null;
     let hovered = null;
     let topologyText = '';
+    let topology = null;
     let statesCollection = null;
     let styleReady = false;
     const finePointer = window.matchMedia('(pointer: fine)').matches;
     const ac = new AbortController();
 
     const tryAddLayers = () => {
-      if (cancelled || !map || !topologyText || !styleReady) return;
-      if (map.getSource('zips-overview')) return;
+      if (cancelled || !map || !styleReady) return false;
+      if (map.getSource('zips-overview')) return true;
+      if (!topology && topologyText) {
+        try {
+          topology = JSON.parse(topologyText);
+        } catch (err) {
+          if (!cancelled) setMapError(err instanceof Error ? err.message : 'The map could not start.');
+          return false;
+        }
+        topologyText = '';
+      }
+      if (!topology) return false;
       if (!propsRef.current.zctas?.length) {
         setLoadState({ phase: 'wait', pct: 90 });
-        return;
+        return false;
       }
       let built;
       try {
-        const topology = JSON.parse(topologyText);
         built = buildCollections(topology, propsRef.current.zctas);
+        topology = null;
       } catch (err) {
         if (!cancelled) setMapError(err instanceof Error ? err.message : 'The map could not start.');
-        return;
+        return false;
       }
       pointIdsRef.current = built.pointIds;
       statusShadowRef.current = new Map(
@@ -543,6 +554,7 @@ export default function TerritoryMap({
       };
       const giveUp = setTimeout(reveal, 8000);
       map.once('idle', reveal);
+      return true;
     };
     addLayersRef.current = tryAddLayers;
 
@@ -749,7 +761,6 @@ export default function TerritoryMap({
         await new Promise((resolve) => setTimeout(resolve, 40));
         if (cancelled) return;
         tryAddLayers();
-        topologyText = '';
       } catch (err) {
         if (cancelled || err?.name === 'AbortError') return;
         const message = err instanceof Error ? err.message : '';
