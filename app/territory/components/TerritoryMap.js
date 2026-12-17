@@ -5,7 +5,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import { feature } from 'topojson-client';
 import { combineFilter, contextFilter, searchBlob, zctaId } from '../../../lib/territory/mapFilter.mjs';
 import { statusLabel } from '../../../lib/territory/status.mjs';
-import { OVERVIEW_MAX_ZOOM, OVERVIEW_TOLERANCE, simplifyPolygons } from '../../../lib/territory/zipSource.mjs';
+import { DETAIL_MIN_ZOOM, geometryIndex, OVERVIEW_MAX_ZOOM, OVERVIEW_TOLERANCE, simplifyTopology } from '../../../lib/territory/zipSource.mjs';
 import { ZCTA_URL } from '../../../lib/territory/zctaUrl.js';
 
 const STYLE_URL = 'https://tiles.openfreemap.org/styles/positron';
@@ -250,9 +250,9 @@ function pushStatus(map, pointIds, updates) {
   write('zip-points', pointUpdates);
 }
 
-function addPolygonLayers(map, source, overview, part, mode, filters, beforeId) {
-  const zoom = { maxzoom: OVERVIEW_MAX_ZOOM };
-  const id = (name) => (overview ? `${name}-overview` : name);
+function addPolygonLayers(map, source, idSuffix, part, mode, filters, beforeId, zoomRange) {
+  const zoom = zoomRange;
+  const id = (name) => (idSuffix ? `${name}-${idSuffix}` : name);
   const place = (layer) => {
     if (beforeId && map.getLayer(beforeId)) map.addLayer(layer, beforeId);
     else map.addLayer(layer);
@@ -413,6 +413,7 @@ export default function TerritoryMap({
     let hovered = null;
     let topologyText = '';
     let topology = null;
+    let detailIndex = null;
     let statesCollection = null;
     let styleReady = false;
     const finePointer = window.matchMedia('(pointer: fine)').matches;
@@ -437,8 +438,8 @@ export default function TerritoryMap({
       }
       let built;
       try {
-        built = buildCollections(topology, propsRef.current.zctas);
-        topology = null;
+        if (!detailIndex) detailIndex = geometryIndex(topology);
+        built = buildCollections(simplifyTopology(topology), propsRef.current.zctas);
       } catch (err) {
         if (!cancelled) setMapError(err instanceof Error ? err.message : 'The map could not start.');
         return false;
@@ -454,8 +455,14 @@ export default function TerritoryMap({
       const filters = propsRef.current.filters;
       map.addSource('zips-overview', {
         type: 'geojson',
-        data: simplifyPolygons(built.polygons),
+        data: built.polygons,
         tolerance: OVERVIEW_TOLERANCE,
+        buffer: 64,
+        maxzoom: OVERVIEW_MAX_ZOOM,
+      });
+      map.addSource('zips', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
         buffer: 64,
       });
       map.addSource('zip-points', { type: 'geojson', data: built.points });
@@ -479,8 +486,12 @@ export default function TerritoryMap({
         else map.addLayer(outline);
       }
       const underOutline = map.getLayer('state-outline') ? 'state-outline' : labels;
-      addPolygonLayers(map, 'zips-overview', true, 'context', mode, filters, underOutline);
-      addPolygonLayers(map, 'zips-overview', true, 'fill', mode, filters, underOutline);
+      const overviewZoom = { maxzoom: OVERVIEW_MAX_ZOOM };
+      const detailZoom = { minzoom: DETAIL_MIN_ZOOM };
+      addPolygonLayers(map, 'zips-overview', 'overview', 'context', mode, filters, underOutline, overviewZoom);
+      addPolygonLayers(map, 'zips-overview', 'overview', 'fill', mode, filters, underOutline, overviewZoom);
+      addPolygonLayers(map, 'zips', '', 'context', mode, filters, underOutline, detailZoom);
+      addPolygonLayers(map, 'zips', '', 'fill', mode, filters, underOutline, detailZoom);
       const context = contextFilter(filters);
       const underLabels = firstLabelLayerId(map);
       const addMarker = (layer) => {
@@ -544,6 +555,64 @@ export default function TerritoryMap({
       propsRef.current.onGeometry?.({
         polygons: built.polygons.features.length,
         circles: built.points.features.length,
+      });
+      let detailKey = '';
+      const refreshDetail = () => {
+        if (cancelled || !map.getSource('zips') || !detailIndex || !topology) return;
+        if (map.getZoom() < DETAIL_MIN_ZOOM - 0.5) {
+          if (!detailKey) return;
+          detailKey = '';
+          map.getSource('zips').setData({ type: 'FeatureCollection', features: [] });
+          return;
+        }
+        const bounds = map.getBounds();
+        const west = bounds.getWest() - 0.6;
+        const south = bounds.getSouth() - 0.6;
+        const east = bounds.getEast() + 0.6;
+        const north = bounds.getNorth() + 0.6;
+        const geometries = [];
+        for (const entry of detailIndex) {
+          const [minX, minY, maxX, maxY] = entry.bbox;
+          if (maxX < west || minX > east || maxY < south || minY > north) continue;
+          geometries.push(entry.geometry);
+        }
+        const key = `${west.toFixed(2)}:${south.toFixed(2)}:${east.toFixed(2)}:${north.toFixed(2)}:${geometries.length}`;
+        if (key === detailKey) return;
+        detailKey = key;
+        const byId = new Map(propsRef.current.zctas.map((row) => [zctaId(row.zcta), row]));
+        const features = [];
+        if (geometries.length) {
+          const collection = feature(topology, { type: 'GeometryCollection', geometries });
+          for (const item of collection.features) {
+            const id = zctaId(item.id);
+            const row = byId.get(id);
+            if (!row || !item.geometry) continue;
+            const properties = propertiesOf(row);
+            const shadow = statusShadowRef.current.get(row.zcta);
+            if (shadow) {
+              properties.status = shadow.status;
+              properties.q = shadow.q;
+            }
+            features.push({ type: 'Feature', id, properties, geometry: item.geometry });
+          }
+        }
+        map.getSource('zips').setData({ type: 'FeatureCollection', features });
+        applyFilter(map, propsRef.current.filters);
+        for (const id of propsRef.current.selected) setFlag(map, built.pointIds, id, { selected: true });
+      };
+      let detailPrimed = false;
+      map.on('zoom', () => {
+        const close = map.getZoom() >= DETAIL_MIN_ZOOM - 0.75;
+        if (close && !detailPrimed) {
+          detailPrimed = true;
+          refreshDetail();
+        } else if (!close) {
+          detailPrimed = false;
+        }
+      });
+      map.on('moveend', () => {
+        detailPrimed = map.getZoom() >= DETAIL_MIN_ZOOM - 0.75;
+        refreshDetail();
       });
       let revealed = false;
       const reveal = () => {
