@@ -12,17 +12,25 @@ import {
   YEAR_BUILT_MIN,
 } from '../../../lib/territory/mapFilter.mjs';
 import { unpackZctas } from '../../../lib/territory/rows.mjs';
+import { SCORE_TIERS } from '../../../lib/territory/scoreColor.mjs';
 import { scoreBreakdown } from '../../../lib/territory/score.mjs';
 import { STATUS_COLOR, STATUS_LABEL, STATUS_OUTLINE } from '../../../lib/territory/status.mjs';
 import '../planner.css';
 
 const TerritoryMap = dynamic(() => import('./TerritoryMap'), { ssr: false });
 
+const COLOR_MODE_KEY = 'territory-color-mode';
+const COLOR_MODES = [['status', 'Status'], ['score', 'Score'], ['combined', 'Both']];
 const ROW_HEIGHT = 64;
 const LIST_HEAD = 44;
 const IMPORT_EXAMPLE = `zip,status,intern_name,notes
 80202,filled,Alex Kim,Sample hire note
 80301,unfilled,,`;
+
+function formatScore(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  return Number(value).toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+}
 
 function formatNumber(value) {
   if (value == null || !Number.isFinite(Number(value))) return '—';
@@ -186,6 +194,14 @@ export default function TerritoryPlanner({ username, allowedStates: initialAllow
   const [sortKey, setSortKey] = useState('score');
   const [sortDir, setSortDir] = useState('desc');
   const [colorMode, setColorMode] = useState('status');
+  useEffect(() => {
+    const saved = window.localStorage.getItem(COLOR_MODE_KEY);
+    if (COLOR_MODES.some(([id]) => id === saved)) setColorMode(saved);
+  }, []);
+  function chooseColorMode(id) {
+    setColorMode(id);
+    window.localStorage.setItem(COLOR_MODE_KEY, id);
+  }
   const [showColleges, setShowColleges] = useState(false);
   const [showStores, setShowStores] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
@@ -662,20 +678,7 @@ export default function TerritoryPlanner({ username, allowedStates: initialAllow
         </div>
       </div>
 
-      <div className="tp-modebar" role="group" aria-label="Map colors">
-        {[['status', 'Status'], ['score', 'Score'], ['combined', 'Both']].map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            className="tp-btn"
-            data-color-mode={id}
-            aria-pressed={colorMode === id}
-            onClick={() => setColorMode(id)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
+      <ColorBy mode={colorMode} onChange={chooseColorMode} className="tp-modebar" />
 
       <div className="tp-workspace" data-view={view}>
         <section className="tp-list-pane" aria-label="Zip list">
@@ -745,18 +748,7 @@ export default function TerritoryPlanner({ username, allowedStates: initialAllow
             onGeometry={setGeometry}
           />
           <div className="tp-map-tools">
-            {[['status', 'Status'], ['score', 'Score'], ['combined', 'Both']].map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                className="tp-btn tp-mode"
-                data-color-mode={id}
-                aria-pressed={colorMode === id}
-                onClick={() => setColorMode(id)}
-              >
-                {label}
-              </button>
-            ))}
+            <ColorBy mode={colorMode} onChange={chooseColorMode} className="tp-colorby" />
             <button type="button" className="tp-btn" aria-pressed={showColleges} onClick={() => setShowColleges((value) => !value)}>Colleges</button>
             <button type="button" className="tp-btn" aria-pressed={showStores} onClick={() => setShowStores((value) => !value)}>Sherwin-Williams</button>
             <button type="button" className="tp-btn" aria-pressed={selectMode} onClick={() => setSelectMode((value) => !value)}>
@@ -941,6 +933,26 @@ function ZipList({ rows, loading, emptyTitle, emptyHint, selected, active, sortK
   );
 }
 
+function ColorBy({ mode, onChange, className }) {
+  return (
+    <div className={className} role="group" aria-label="Color by">
+      <span className="tp-colorby-label">Color by</span>
+      {COLOR_MODES.map(([id, label]) => (
+        <button
+          key={id}
+          type="button"
+          className={`tp-btn${className === 'tp-colorby' ? ' tp-mode' : ''}`}
+          data-color-mode={id}
+          aria-pressed={mode === id}
+          onClick={() => onChange(id)}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function Legend({ mode, showColleges, showStores, geometry, dimmed }) {
   const [open, setOpen] = useState(true);
   const [ready, setReady] = useState(false);
@@ -967,9 +979,15 @@ function Legend({ mode, showColleges, showStores, geometry, dimmed }) {
             ))
           ) : (
             <>
-              <div className="tp-heat" />
-              <div className="tp-heat-labels"><span>0</span><span>100</span></div>
-              {mode === 'combined' ? (
+              {SCORE_TIERS.map((tier) => (
+                <div key={tier.label} className="tp-swatch">
+                  <span className="tp-dot" style={{ '--c': tier.color }} />
+                  {tier.label}
+                </div>
+              ))}
+              {mode === 'score' ? (
+                <p className="tp-legend-note">Filled zips are gray, with a green outline.</p>
+              ) : (
                 <>
                   <p className="tp-legend-note">Fill is the score. Outline is the status.</p>
                   {Object.entries(STATUS_LABEL).map(([id, label]) => (
@@ -979,7 +997,7 @@ function Legend({ mode, showColleges, showStores, geometry, dimmed }) {
                     </div>
                   ))}
                 </>
-              ) : null}
+              )}
             </>
           )}
           {mode !== 'status' ? (
@@ -1059,18 +1077,22 @@ function ZipDetail({ row, busy, onClose, onSave }) {
         {row.residential === false ? <span className="tp-badge">Not residential</span> : null}
       </div>
       <div className="tp-score-hero" style={{ color: score >= 75 ? '#9A3412' : '#111827' }}>
-        {row.score == null ? '—' : Math.round(score)}
+        {formatScore(row.score)}
       </div>
       <div className="tp-meter" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, score || 0))}%` }} /></div>
       <p className="tp-score-caption">45 pts homes · 25 pts home value · 20 pts Sherwin-Williams density · 10 pts winter</p>
       <div className="tp-parts">
-        {scoreBreakdown(row).map((part) => (
-          <div key={part.id} className="tp-part">
-            <span>{part.label}</span>
-            <b>{part.points == null ? '—' : `${Math.round(part.points)}/${part.max}`}</b>
-            <small>{part.hint}</small>
-          </div>
-        ))}
+        {scoreBreakdown(row).map((part) => {
+          const width = part.points == null || !part.max ? 0 : Math.max(0, Math.min(100, (part.points / part.max) * 100));
+          return (
+            <div key={part.id} className="tp-part">
+              <span>{part.label}</span>
+              <b>{part.points == null ? '—' : `${formatScore(part.points)}/${part.max}`}</b>
+              <div className="tp-part-bar" aria-hidden="true"><span style={{ width: `${width}%` }} /></div>
+              <small>{part.hint}</small>
+            </div>
+          );
+        })}
       </div>
       <label>Status</label>
       <div className="tp-seg">
