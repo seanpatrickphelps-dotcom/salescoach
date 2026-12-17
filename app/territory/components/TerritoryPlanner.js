@@ -355,7 +355,6 @@ export default function TerritoryPlanner({ username }) {
     setSortKey('score');
     setSortDir('desc');
     setFitRequest((value) => value + 1);
-    if (window.innerWidth < 960) setView('list');
   }
 
   function clearFilters() {
