@@ -42,6 +42,16 @@ printf '%s' 'your password' | node scripts/hash-territory-password.mjs
 
 Paste the stdout line into that user's `hash` field. To add a login, append another `{"username","hash"}` object and redeploy. Removing a user from the array revokes access on the next request.
 
+### `TERRITORY_USER_SCOPES`
+
+Optional. Server-only JSON. Each key is a lowercase username. `states` is an array of 2-letter state codes. A user who is not listed keeps access to every state. Do not commit real usernames or scopes.
+
+```json
+{"alex":{"states":["OH"]}}
+```
+
+Set it on the Vercel project and redeploy. An invalid value fails closed with a configuration error instead of opening every state.
+
 ### Territory data
 
 Market scores, statuses, colleges, and Sherwin-Williams stores are not in this repo. They live in a private Supabase Postgres database. The app reads and writes them only on the server, with the service role key. Do not add a `NEXT_PUBLIC_` prefix to either variable, and do not put the service role key in client code.

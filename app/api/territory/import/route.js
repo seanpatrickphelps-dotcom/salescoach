@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireTerritoryUser, territoryErrorResponse } from '../../../../lib/territory/api.mjs';
 import { parseCsv, validateImport } from '../../../../lib/territory/csv.mjs';
-import { applyStatusUpdates, loadTerritoryZctas } from '../../../../lib/territory/db.mjs';
+import { applyStatusUpdates, loadTerritoryZctas, TerritoryDataError, zctasOutsideScope } from '../../../../lib/territory/db.mjs';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -27,9 +27,23 @@ export async function POST(request) {
   }
 
   try {
-    const zctas = await loadTerritoryZctas();
+    const zctas = await loadTerritoryZctas(auth.user.allowedStates);
     const known = new Set(zctas.map((row) => row.zcta));
     const report = validateImport(parseCsv(csv), known);
+    if (auth.user.allowedStates) {
+      const mentioned = report.errors
+        .filter((error) => error.message === 'Zip is not in the territory list.')
+        .map((error) => error.zip);
+      const outside = new Set(await zctasOutsideScope(mentioned, auth.user.allowedStates));
+      if (outside.size) {
+        for (const error of report.errors) {
+          if (outside.has(error.zip)) error.message = 'Zip is outside your states.';
+        }
+        if (body.commit) {
+          throw new TerritoryDataError('That zip is outside your states.', 403, 'forbidden_state');
+        }
+      }
+    }
     if (report.fileError) {
       return NextResponse.json({ error: report.fileError }, { status: 400 });
     }
@@ -60,7 +74,7 @@ export async function POST(request) {
       status: row.status,
       ...(Object.prototype.hasOwnProperty.call(row, 'internName') ? { internName: row.internName } : {}),
       ...(Object.prototype.hasOwnProperty.call(row, 'notes') ? { notes: row.notes } : {}),
-    })), auth.user.username);
+    })), auth.user.username, auth.user.allowedStates);
     return NextResponse.json({
       commit: true,
       ...payload,
